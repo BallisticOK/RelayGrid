@@ -26,9 +26,10 @@ A missing file that has a base was deleted. A missing file without a base is new
 
 1. `GET /health` on all known servers. Use the one with role `primary` and the highest `term`.
 2. `GET /spaces/SPACE/manifest`.
+   `need` in it lists hashes of current files the server has lost. If this machine has a file with exactly that hash at that path, `PUT` the blob again; no commit is needed.
 3. Scan the folder. Skip files changed in the last 3 seconds; they may still be being written.
 4. For each path in local, base or server, apply the table.
-   - **Take:** download to a temporary file in the same folder, check the hash, set the `mtime`, and rename it over the old one.
+   - **Take:** download to a temporary file in the same folder, check the hash (if it is wrong, `HEAD /blobs/SHA?check=1` makes the server read its own copy), set the `mtime`, and rename it over the old one.
    - **Send:** `HEAD /blobs/SHA`; if missing, `PUT` it. Hash the file again; if it changed meanwhile, leave it for the next pass. Then `commit` with the server's current hash as `base`.
    - **409:** another machine was faster. Leave it for the next pass.
 5. Store the base of every file, with the `cluster`, `term` and `rev` of the manifest.

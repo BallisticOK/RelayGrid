@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 3.8.0 (2026-12-23)
+
+- **Every server checks its own files against its manifest,** also the one in charge: a quick look every hour and after taking charge, every byte once a day. A missing or damaged file comes back from whichever server has it, and otherwise from a PC that has exactly that version.
+- Copies compare their manifest within a minute after a change instead of once an hour, and correct single wrong entries themselves.
+- The dashboard shows each server's manifest number: the same number means the same files.
+- A damaged file is kept in `damaged/` until a good one is back. A file that arrives damaged makes the sender read its own copy.
+
 ## 3.7.0 (2026-12-23)
 
 - **Watch it fall asleep:** the server in charge tells one machine after the other, waits until each really sleeps, and goes last. The live map shows every signal, powers down what sleeps, and lights it up again when something changes. `RELAYGRID_SLEEP_PACE` sets the speed.

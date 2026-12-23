@@ -28,11 +28,11 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("RelayGrid")]
-[assembly: AssemblyVersion("3.7.0.0")]
-[assembly: AssemblyFileVersion("3.7.0.0")]
+[assembly: AssemblyVersion("3.8.0.0")]
+[assembly: AssemblyFileVersion("3.8.0.0")]
 
 class Program {
-    public const string Version = "3.7.0";
+    public const string Version = "3.8.0";
     public static string Home = Environment.GetEnvironmentVariable("RELAYGRID_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RelayGrid");
 
     // Two set-ups with different homes can run side by side.
@@ -410,6 +410,8 @@ class Api {
             }
         }
         Term = now.term;
+        Need.Clear();
+        if (d.TryGetValue("need", out v) && v is System.Collections.ArrayList) foreach (object x in (System.Collections.ArrayList)v) Need.Add(x as string ?? "");
         var map = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
         foreach (Dictionary<string, object> f in (System.Collections.ArrayList)d["files"]) {
             map[(string)f["path"]] = new Entry {
@@ -419,8 +421,10 @@ class Api {
         return map;
     }
 
-    public bool HasBlob(string sha) {
-        var r = Req("HEAD", "/api/v1/blobs/" + sha, 15000);
+    public readonly HashSet<string> Need = new HashSet<string>();  // files the server has lost
+
+    public bool HasBlob(string sha, bool check = false) {  // check: it arrived damaged, so the server should read its own
+        var r = Req("HEAD", "/api/v1/blobs/" + sha + (check ? "?check=1" : ""), check ? 60000 : 15000);
         try { using (r.GetResponse()) return true; }
         catch (WebException e) {
             Gone(e);
@@ -599,6 +603,18 @@ class SyncEngine {
         if (behind) Log.Write(space + ": " + Api.ServerName + " took over without the very latest changes; sending those again");
         var local = Scan(space, root);
 
+        foreach (var e in remote) {  // a file the server has lost, and this PC still has exactly that version
+            LocalFile f;
+            if (e.Value.deleted || !Api.Need.Contains(e.Value.sha) || !local.TryGetValue(e.Key, out f)) continue;
+            try {
+                if (Sha(f.full) != e.Value.sha) continue;
+                Api.PutBlob(e.Value.sha, f.full);
+                Api.Need.Remove(e.Value.sha);
+                Log.Write(space + ": " + Api.ServerName + " had lost " + e.Key + "; sent it again");
+            } catch (ServerDown) { throw; }
+            catch (Exception x) { Log.Write(space + ": " + e.Key + ": " + x.Message); }
+        }
+
         int remoteLive = 0;
         foreach (var e in remote.Values) if (!e.deleted) remoteLive++;
         // First sync on a machine that joins a server which already has data: the server's copy wins.
@@ -667,7 +683,7 @@ class SyncEngine {
                         string tmp = Path.Combine(Path.GetDirectoryName(target), "~relaygrid-" + Guid.NewGuid().ToString("N") + ".tmp");
                         try {
                             Api.GetBlob(rSha, tmp);
-                            if (Sha(tmp) != rSha) throw new Exception("downloaded file is damaged");
+                            if (Sha(tmp) != rSha) { Api.HasBlob(rSha, true); throw new Exception("downloaded file is damaged"); }
                             File.SetLastWriteTimeUtc(tmp, FromMs(R.mtime));
                             if (File.Exists(target)) File.Replace(tmp, target, null, true); else File.Move(tmp, target);
                         } finally { if (File.Exists(tmp)) File.Delete(tmp); }
@@ -872,6 +888,7 @@ static class Agent {
     }
 
     static void LongPoll() {
+        int need = 0;
         while (true) {
             if (paused.Count > 0 && paused.Count == eng.Cfg.spaces.Count) { eng.Asleep = false; Thread.Sleep(2000); continue; }
             try {
@@ -881,6 +898,8 @@ static class Agent {
                 bool more = st == 200 && Convert.ToInt64(d["rev"]) > eng.LastRev;
                 eng.Asleep = st == 200 && !more && d.TryGetValue("sleep", out z) && true.Equals(z);
                 if (st != 200) Thread.Sleep(3000);
+                int n = st == 200 && d.TryGetValue("need", out z) ? Convert.ToInt32(z) : 0;
+                if (n != need) { need = n; if (n > 0) dirty = true; }  // the server lost a file; perhaps this PC has it
                 if (more) { dirty = true; Thread.Sleep(1000); }  // the server answers at once until the pass is done
             } catch { if (eng.Asleep) { eng.Asleep = false; dirty = true; } Thread.Sleep(3000); while (eng.Offline) Thread.Sleep(500); }  // Worker looks for the server
         }

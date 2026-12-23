@@ -38,7 +38,7 @@ Only the server in charge answers these; a copy says `421`. See [the protocol](p
 
 | Request | What it does |
 |---|---|
-| `GET /spaces/SPACE/manifest?since=REV` | Files changed after `REV`, also deleted ones: `{rev, term, terms, cluster, files: [{path, sha, size, mtime, deleted, rev, device}]}` |
+| `GET /spaces/SPACE/manifest?since=REV` | Files changed after `REV`, also deleted ones, and `need`, the hashes of current files the server has lost: `{rev, term, terms, cluster, need, files: [{path, sha, size, mtime, deleted, rev, device}]}` |
 | `PUT /blobs/SHA` | Uploads content. The body must have that SHA-256. |
 | `POST /spaces/SPACE/commit` | Makes uploaded content the current version |
 | `POST /spaces/SPACE/restore` | `{path, sha}`: makes an old version current again |
@@ -61,7 +61,7 @@ Only the server in charge answers these; a copy says `421`. See [the protocol](p
 | Request | What it does |
 |---|---|
 | `POST /servers/promote` | Puts this server in charge |
-| `POST /servers/hello` (also answered by a copy), `POST /servers/stepdown`, `GET /replica`, `GET /replica/digest` | Used between servers. Not stable; don't build on them. |
+| `POST /servers/hello` (also answered by a copy), `POST /servers/stepdown`, `GET /replica`, `GET /replica/digest`, `GET /replica/files` | Used between servers. Not stable; don't build on them. |
 
 ## Live events
 

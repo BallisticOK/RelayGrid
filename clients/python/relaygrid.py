@@ -14,7 +14,7 @@ It follows the same rules as clients/windows/RelayGrid.cs; docs/protocol.md expl
 import argparse, hashlib, http.client, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 
-VERSION = "3.7.0"
+VERSION = "3.8.0"
 HOME = os.environ.get("RELAYGRID_HOME") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "relaygrid")
 CONFIG = os.path.join(HOME, "config.json")
 COMMON = ["*.lock", "*.tmp", "~relaygrid-*", "~gta6sync-*", "desktop.ini", "Thumbs.db", ".DS_Store"]
@@ -212,6 +212,7 @@ class Api:
                         break
                     own = term == seen["term"]
         self.saw_term(mark["term"])
+        self.need = set(d.get("need") or ())  # files the server has lost
         return {f["path"]: f for f in d["files"]}, mark, behind
 
     def knows(self, space, path, sha):
@@ -242,6 +243,7 @@ class Api:
                 self.base = None
                 raise ServerDown(str(e))
         if sha_of(dest) != sha:
+            self.call("HEAD", f"/api/v1/blobs/{sha}?check=1")[1].close()  # perhaps it is damaged there
             raise RuntimeError("downloaded file is damaged")
 
     def commit(self, space, path, base, sha="", size=0, mtime=0, deleted=False):
@@ -320,6 +322,17 @@ class Sync:
         if behind:
             log(f"{space}: {api.name} took over without the very latest changes; sending those again")
         local = self.scan(space, root)
+        for p, there in remote.items():  # a file the server has lost, and this machine still has exactly that version
+            if there["sha"] in api.need and not there["deleted"] and p in local:
+                try:
+                    if sha_of(local[p][0]) == there["sha"]:
+                        api.put_blob(there["sha"], local[p][0])
+                        api.need.discard(there["sha"])
+                        log(f"{space}: {api.name} had lost {p}; sent it again")
+                except (OSError, RuntimeError) as e:
+                    if isinstance(e, ServerDown):
+                        raise
+                    log(f"{space}: {p}: {e}")
         # The first sync of a machine that joins a server which already has files: the server's copy wins.
         adopt = first and any(not r["deleted"] for r in remote.values())
         if not local and len(state) > 20:
@@ -470,6 +483,7 @@ class Sync:
         return hash(tuple(sorted((s, p, x[1], x[2]) for s in self.cfg["spaces"] if s not in skip for p, x in self.scan(s, self.root(s)).items())))
 
     def poll(self, wake):  # the server answers as soon as something changes there
+        need = 0
         while True:
             if self.all_paused:
                 self.asleep = False
@@ -479,6 +493,10 @@ class Sync:
                 d = self.poller.wait(self.rev, self.asleep)
                 more = d["rev"] > self.rev
                 self.asleep = not more and d.get("sleep") is True
+                if d.get("need", 0) != need:
+                    need = d.get("need", 0)
+                    if need:  # the server lost a file; perhaps this machine has it
+                        wake.set()
                 if more:
                     wake.set()
                     time.sleep(1)

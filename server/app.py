@@ -38,7 +38,7 @@ import zlib
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.7.0"
+VERSION = "3.8.0"
 
 
 def env(name, default=""):
@@ -105,6 +105,7 @@ MAIN = env("MAIN", "").strip().lower() in ("1", "true", "yes", "on")  # takes ch
 RETURN_AFTER = int(env("RETURN_AFTER", "20"))  # seconds the main server has to be in sync before it does
 GREET_EVERY = float(env("GREET_EVERY", "15"))  # seconds between two rounds of news among the servers
 SLEEP_AFTER = float(env("SLEEP_AFTER", "600"))  # seconds without any change until the whole grid goes quiet; 0: never
+COMPARE_AFTER = float(env("COMPARE_AFTER", "60"))  # seconds after a change until a copy compares its manifest again
 SLEEP_PACE = float(env("SLEEP_PACE", "3"))  # seconds for each step on the way to sleep; the dashboard shows them
 HOLD = 6 * 3600  # how long a sleeping machine or copy waits on one silent connection
 TAKEOVER = int(env("TAKEOVER", "60"))  # seconds without the server in charge before a copy steps in
@@ -566,6 +567,28 @@ def replica(since, limit):
     return {"id": mirror.cluster() or sid, "name": NAME, "rev": int(rev[0]) if rev else 0, "at": at, "rows": rows, "term": term, "terms": terms}
 
 
+FILE_COLS = "space, path, sha, size, mtime, deleted, rev, device, updated"
+
+
+def file_sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        while b := f.read(1 << 20):
+            h.update(b)
+    return h.hexdigest()
+
+
+_print = {"of": None, "v": ""}
+
+
+def manifest_print():
+    """Short name for the whole list of files. Two servers that show the same one hold the same files."""
+    of = (current_rev(), mirror.term, mirror.verified)
+    if _print["of"] != of:
+        _print.update(v=digest()["digest"][:8], of=of)
+    return _print["v"]
+
+
 def digest():
     """One fingerprint for everything the server holds now, to compare two servers."""
     h = hashlib.sha256()
@@ -582,7 +605,8 @@ def self_report():
     s = storage_stats()
     r = dict(name=NAME, version=VERSION, rev=current_rev(), urls=URLS, host=host_report(), blobs=s["blobs"],
              stored_bytes=s["stored_bytes"], disk_free=s["disk_free"], disk_total=s["disk_total"],
-             files=q("SELECT COUNT(*) FROM files WHERE deleted=0")[0][0], role=mirror.role, term=mirror.term, main=MAIN, offer=updates.offer)
+             files=q("SELECT COUNT(*) FROM files WHERE deleted=0")[0][0], role=mirror.role, term=mirror.term, main=MAIN, offer=updates.offer,
+             manifest=manifest_print(), lacking=len(mirror.lacking))
     if mirror.role == "copy":
         r.update(state=mirror.state, note=mirror.note, verified=mirror.verified)
     return r
@@ -668,8 +692,8 @@ def lock_adopt(x):
 def clean_report(b):
     """Only the expected fields, in the expected shape: the dashboard shows these."""
     num = lambda k: b[k] if isinstance(b.get(k), (int, float)) and not isinstance(b.get(k), bool) else 0
-    out = {k: num(k) for k in ("rev", "blobs", "stored_bytes", "disk_free", "disk_total", "files", "verified", "term")}
-    out.update({k: str(b.get(k) or "")[:200] for k in ("version", "state", "note", "role")})
+    out = {k: num(k) for k in ("rev", "blobs", "stored_bytes", "disk_free", "disk_total", "files", "verified", "term", "lacking")}
+    out.update({k: str(b.get(k) or "")[:200] for k in ("version", "state", "note", "role", "manifest")})
     out["urls"] = [u for u in (b.get("urls") if isinstance(b.get("urls"), list) else []) if isinstance(u, str) and URL_RE.match(u)][:4]
     out["main"] = b.get("main") is True
     h = b.get("host")
@@ -719,7 +743,9 @@ class Mirror:
         self.rescued = int(get_meta("rescued", "0"))
         self.state, self.note, self.verified, self.seen = "starting", "", 0, 0.0
         self.primary = json.loads(get_meta("primary_info", "null")) or {}
-        self.checked = self.rehashed = self.witness = 0.0
+        self.checked = self.rehashed = self.looked = self.witness = 0.0
+        self.checked_rev = -1  # the revision at which the manifests were last found equal
+        self.lacking, self.care = {}, threading.Event()  # current files that are not here: sha -> size, space, path, since
         self.heard = 0  # the highest term a PC has mentioned
         self.contact = time.time()  # last sign of life from a primary
         self.falling, self.slept, self.down = None, set(), []  # on the way to sleep: who asked, who was told to, who does
@@ -869,14 +895,14 @@ class Mirror:
             return
         now, active = time.time(), self.active
         quiet = now - active
-        if lock_info()["held"] or moving:
+        if lock_info()["held"] or moving or self.repairing():
             self.active = now
             return
         here = [s or "" for s, seen in q("SELECT status, seen FROM devices") if now - seen < 120]
         if quiet < (SLEEP_AFTER if here else min(SLEEP_AFTER, 120)) or any(not s.startswith(("in sync", "synced")) for s in here):
             return
         for p in servers_report():
-            if not p["online"] or p["state"] != "in sync" or p["behind"] or not p["verified"]:
+            if not p["online"] or p["state"] != "in sync" or p["behind"] or not p["verified"] or p.get("lacking"):
                 return
             if p.get("main") and not (self.took_over or {}).get("chosen"):
                 return  # that one is about to take its place back
@@ -893,6 +919,8 @@ class Mirror:
             return f"{lock['app'] or 'A program'} is running on {lock['device']}"
         if moving:
             return "Files are being moved right now"
+        if self.repairing():
+            return "A missing file is being fetched"
         now = time.time()
         for name, status, seen in q("SELECT name, status, seen FROM devices"):
             if now - seen < 120 and not (status or "").startswith(("in sync", "synced")):
@@ -1004,6 +1032,8 @@ class Mirror:
         print(f"IN CHARGE, term {self.term}: {why}", flush=True)
         event("charge", NAME, why)
         self.active = time.time()
+        self.looked = 0.0  # what this server now answers for should really be here
+        self.care.set()
         self.hang_up()
         self.rise()
         if lock is None and self.boss_lock:
@@ -1059,7 +1089,7 @@ class Mirror:
         now = time.time()
         if not MAIN or self.role != "copy" or self.state != "in sync" or not self.steady or now < self.not_before:
             return
-        if not self.checked or current_rev() < self.leader_rev or self.primary.get("main"):
+        if not self.checked or not self.rehashed or self.repairing() or current_rev() < self.leader_rev or self.primary.get("main"):
             return
         if self.chosen_at > started:  # somebody put the other one in charge while this server was up: respect that until it restarts
             return
@@ -1091,21 +1121,22 @@ class Mirror:
                 return self.step_down(f"{n} took over")
 
     # ---- copying
-    def fetch(self, sha, size, where, needed):
-        """Get one blob, checked against its own name before it is kept."""
+    def fetch(self, sha, size, where, needed, base=None, name=None):
+        """Get one blob, checked against its own name before it is kept. From the primary, unless another server is named."""
+        name = name or self.who()
         dest = blob_path(sha)
         if os.path.exists(dest):
             return True
         if shutil.disk_usage(DATA).free < size + MIN_FREE:
             raise OSError("this server's disk is nearly full")
-        c, r = self.request("GET", "/api/v1/blobs/" + sha, timeout=60)
+        c, r = self.request("GET", "/api/v1/blobs/" + sha, timeout=60, base=base)
         tmp = os.path.join(DATA, "tmp", uuid.uuid4().hex)
         try:
             if r.status == 404 and not needed:
                 return False  # an old version the primary no longer stores
             if r.status != 200:
-                raise OSError(f"{self.who()} answered {r.status} for a file")
-            tr = Transfer("up", self.who(), sha, size)
+                raise OSError(f"{name} answered {r.status} for a file")
+            tr = Transfer("up", name, sha, size)
             tr.ev.update(where)
             h, ok = hashlib.sha256(), False
             try:
@@ -1120,6 +1151,8 @@ class Mirror:
             finally:
                 tr.end(ok)
             if not ok:
+                c2, r2 = self.request("HEAD", f"/api/v1/blobs/{sha}?check=1", timeout=60, base=base)  # perhaps it is damaged there
+                c2.close()
                 raise OSError("a file arrived damaged, fetching it again")
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             os.chmod(tmp, 0o444)
@@ -1267,36 +1300,147 @@ class Mirror:
                 since = at
 
     def compare(self):
-        for attempt in (1, 2):
+        for attempt in (1, 2, 3):
             d = self.ask("digest", "GET", "/api/v1/replica/digest")
             mine = digest()
             if d["rev"] != mine["rev"]:
                 return  # it changed meanwhile; compared again after the next change
             if d["digest"] == mine["digest"]:
                 self.checked = self.verified = time.time()
+                self.checked_rev = d["rev"]
                 return
             if attempt == 1:
                 print("copy differs from the primary, replaying its history", flush=True)
                 self.pull(0)
-        raise Stop("the copy still differs after replaying everything")
+            elif attempt == 2:
+                self.settle()
+        raise Stop("the copy still differs after taking over every file")
 
-    def rehash(self):
-        """Read every stored version back from disk; fetch any that are missing or damaged again."""
-        self.rehashed = time.time()
-        cur = {r[0] for r in q("SELECT sha FROM files WHERE deleted=0")}
-        for sha, size, space, path in q("SELECT sha, MAX(size), space, path FROM history WHERE deleted=0 GROUP BY sha"):
-            p, h = blob_path(sha), hashlib.sha256()
-            if os.path.exists(p):
-                with open(p, "rb") as f:
-                    while b := f.read(1 << 20):
-                        h.update(b)
-                if h.hexdigest() == sha:
-                    continue
-                print("damaged copy, fetching again:", path, flush=True)
-                force_remove(p)
-            if self.fetch(sha, size, place(space, path), sha in cur):
-                for sp, pa in q("SELECT space, path FROM files WHERE sha=? AND deleted=0", (sha,)):
-                    library_set(sp, pa, sha)
+    def settle(self):
+        """Replaying the history was not enough: go through the primary's manifest file by file and make this one equal."""
+        d = self.ask("digest", "GET", "/api/v1/replica/files")
+        if d["rev"] != current_rev():
+            return
+        mine = {(r[0], r[1]): r for r in q(f"SELECT {FILE_COLS} FROM files")}
+        theirs = {(r[0], r[1]): tuple(r) for r in d["rows"]}
+        wrong = [r for k, r in theirs.items() if mine.get(k) != r]
+        extra = [r for k, r in mine.items() if k not in theirs]
+        for space, path, sha, size, mtime, deleted, rev, device, updated in wrong:
+            if not SPACE_RE.match(space) or norm_path(path) != path or not (deleted or SHA_RE.match(sha)):
+                raise Stop("the primary sent a file that does not make sense")
+            if not deleted:
+                self.fetch(sha, size, place(space, path), True)
+        for r in extra:
+            if not r[5] and os.path.exists(blob_path(r[2])):  # the primary knows nothing of it: out of the way, not gone
+                keep = os.path.join(DATA, "rescued", f"{time.strftime('%Y-%m-%d', time.localtime(r[8]))}-change-{r[6]}", r[0], *r[1].split("/"))
+                if not os.path.exists(keep):
+                    os.makedirs(os.path.dirname(keep), exist_ok=True)
+                    shutil.copyfile(blob_path(r[2]), keep)
+                    self.rescued += 1
+                    set_meta("rescued", str(self.rescued))
+        with dblock:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.executemany("DELETE FROM files WHERE space=? AND path=?", [r[:2] for r in extra])
+                db.executemany(f"INSERT OR REPLACE INTO files({FILE_COLS}) VALUES(?,?,?,?,?,?,?,?,?)", wrong)
+                db.execute("COMMIT")
+            except Exception:
+                db.execute("ROLLBACK")
+                raise
+        for r in extra:
+            library_set(r[0], r[1], "")
+        for r in wrong:
+            library_set(r[0], r[1], "" if r[5] else r[2])
+        print(f"manifest corrected: {len(wrong)} files taken from {self.who()}, {len(extra)} set aside", flush=True)
+
+    # ---- does this server really hold what its manifest says?
+    def inspect(self, deep=False):
+        """Looks for files that are missing or damaged. A quick look compares sizes, a deep one reads every stored version."""
+        for sha, size, space, path in q(f"SELECT sha, MAX(size), space, path FROM {'history' if deep else 'files'} WHERE deleted=0 GROUP BY sha"):
+            self.examine(sha, size if not deep else None)
+            if deep and self.role == "copy" and not os.path.exists(blob_path(sha)) and sha not in self.lacking and self.base:
+                try:
+                    self.fetch(sha, size, place(space, path), False)  # an older version
+                except (OSError, http.client.HTTPException) as e:
+                    print("older version not fetched:", e, flush=True)
+        self.looked = time.time()
+        if deep:
+            self.rehashed = self.looked
+
+    def examine(self, sha, size=None):
+        """One stored file. With the right size it is taken for good, without a size it is read."""
+        p = blob_path(sha)
+        try:
+            if os.path.getsize(p) == size or file_sha(p) == sha:
+                return
+            # Not deleted: it may be the last trace of that version.
+            os.makedirs(os.path.join(DATA, "damaged"), exist_ok=True)
+            os.replace(p, os.path.join(DATA, "damaged", sha))
+            print("damaged file set aside:", sha, flush=True)
+        except FileNotFoundError:
+            pass
+        self.miss(sha)
+
+    def miss(self, sha):
+        """A file is not here. If it belongs to the current ones, it is looked for."""
+        r = q("SELECT size, space, path FROM files WHERE sha=? AND deleted=0 LIMIT 1", (sha,))
+        if not r or sha in self.lacking or os.path.exists(blob_path(sha)):
+            return
+        self.lacking[sha] = (*r[0], time.time())
+        print("missing here, looking for it:", r[0][2], flush=True)
+        self.touch()
+        self.care.set()
+
+    def regained(self, sha):
+        for space, path in q("SELECT space, path FROM files WHERE sha=? AND deleted=0", (sha,)):
+            library_set(space, path, sha)
+        gone = self.lacking.pop(sha, None)
+        old = os.path.join(DATA, "damaged", sha)
+        if os.path.exists(old):
+            force_remove(old)
+        if gone:
+            print("complete again:", gone[2], flush=True)
+            _stats["t"] = 0
+            self.nudge.set()
+
+    def repairing(self):
+        """Whether files are being looked for. After an hour nobody seems to have them, and that must not hold up the rest."""
+        return any(time.time() - x[3] < 3600 for x in list(self.lacking.values()))
+
+    def repair(self):
+        """Gets missing files from whichever server has them, the one in charge first. PCs see the list in the manifest."""
+        found = [(n, h) for n, h in self.look().items() if h and h.get("cluster") == self.cluster()]
+        found.sort(key=lambda x: (x[1]["role"] != "primary", -x[1]["term"], -x[1]["rev"]))
+        for sha, (size, space, path, _) in list(self.lacking.items()):
+            if not q("SELECT 1 FROM files WHERE sha=? AND deleted=0", (sha,)):
+                self.lacking.pop(sha, None)  # replaced or deleted meanwhile
+                continue
+            for n, h in found:
+                try:
+                    if self.fetch(sha, size, place(space, path), False, h["base"], n):
+                        self.regained(sha)
+                        break
+                except (OSError, http.client.HTTPException) as e:
+                    print(f"{path} from {n}: {e}", flush=True)
+
+    def tend(self):
+        """Runs beside the copying, so that reading everything holds up nothing."""
+        delay = 5
+        while True:
+            try:
+                if not self.asleep:
+                    if time.time() - self.rehashed > self.REHASH_EVERY:
+                        self.inspect(True)
+                    elif time.time() - self.looked > self.CHECK_EVERY:
+                        self.inspect()
+                    if self.lacking and PEERS:
+                        self.repair()
+            except Exception as e:
+                print("checking files:", e, flush=True)
+            delay = min(delay * 2, 300) if self.lacking else 5
+            if self.care.wait(delay):
+                self.care.clear()
+                delay = 5
 
     def greet(self, name, urls):
         """Swaps news with one other server, whichever of its addresses works."""
@@ -1408,10 +1552,8 @@ class Mirror:
             if self.role != "copy":
                 return
             self.pull()
-        if time.time() - self.checked > self.CHECK_EVERY:
+        if time.time() - self.checked > (self.CHECK_EVERY if self.checked_rev == current_rev() else COMPARE_AFTER):
             self.compare()
-        if time.time() - self.rehashed > self.REHASH_EVERY:
-            self.rehash()
         if self.state != "in sync" or before != current_rev():
             self.state, self.note = "in sync", ""
             _stats["t"] = 0  # count the stored files again
@@ -1466,6 +1608,7 @@ class Mirror:
         self.first_look()
         threading.Thread(target=self.run, daemon=True).start()
         threading.Thread(target=self.hello, daemon=True).start()
+        threading.Thread(target=self.tend, daemon=True).start()
 
 
 mirror = Mirror()
@@ -1676,6 +1819,7 @@ def overview():
             "update": {"on": bool(UPDATE), "checked": updates.checked, "offer": updates.offer},
             "sleep": {"asleep": mirror.asleep, "since": mirror.asleep_since, "after": SLEEP_AFTER, "falling": mirror.falling is not None, "down": list(mirror.down)},
             "server": dict(name=NAME, role=mirror.role, urls=URLS, term=mirror.term, main=MAIN, took_over=mirror.took_over, rescued=mirror.rescued,
+                           manifest=manifest_print(), lacking=len(mirror.lacking),
                            **(dict(state=mirror.state, note=mirror.note, verified=mirror.verified) if mirror.role == "copy" else {}))}
 
 
@@ -1877,12 +2021,16 @@ class Handler(BaseHTTPRequestHandler):
             since = int(qs.get("since", ["0"])[0])
             rows = q("SELECT path, sha, size, mtime, deleted, rev, device FROM files WHERE space=? AND rev>?", (m.group(1), since))
             files = [dict(path=r[0], sha=r[1], size=r[2], mtime=r[3], deleted=bool(r[4]), rev=r[5], device=r[6]) for r in rows]
-            return self.send(200, {"rev": current_rev(), "files": files, "term": mirror.term, "terms": mirror.terms, "cluster": mirror.cluster()})
+            return self.send(200, {"rev": current_rev(), "files": files, "term": mirror.term, "terms": mirror.terms, "cluster": mirror.cluster(),
+                                   "need": list(mirror.lacking)})
 
         m = re.match(r"^/api/v1/blobs/([0-9a-f]{64})$", path)
         if m:
             p = blob_path(m.group(1))
+            if "check" in qs:  # somebody got it damaged
+                mirror.examine(m.group(1))
             if not os.path.exists(p):
+                mirror.miss(m.group(1))
                 return self.send(404, {"error": "no such blob"})
             name = qs.get("name", [None])[0]
             return self.send_file(p, os.path.basename(name) if name else None, sha=m.group(1))
@@ -1891,6 +2039,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, replica(int(qs.get("since", ["0"])[0]), max(1, min(int(qs.get("limit", ["200"])[0]), 1000))))
         if path == "/api/v1/replica/digest":
             return self.send(200, digest())
+        if path == "/api/v1/replica/files":
+            with dblock:
+                rows = db.execute(f"SELECT {FILE_COLS} FROM files").fetchall()
+                rev = db.execute("SELECT v FROM meta WHERE k='rev'").fetchone()
+            return self.send(200, {"rev": int(rev[0]) if rev else 0, "rows": rows})
 
         if path == "/api/v1/live":
             return self.live()
@@ -1920,7 +2073,7 @@ class Handler(BaseHTTPRequestHandler):
                     with held_lock:
                         held.pop(id(self), None)
             self.news = current_rev() > since
-            return self.send(200, {"rev": current_rev(), "lock": lock_info(), "sleep": mirror.sleeps(name) if state is not None else mirror.asleep})
+            return self.send(200, {"rev": current_rev(), "lock": lock_info(), "need": len(mirror.lacking), "sleep": mirror.sleeps(name) if state is not None else mirror.asleep})
 
         if path == "/api/v1/lock":
             return self.send(200, lock_info())
@@ -1988,6 +2141,8 @@ class Handler(BaseHTTPRequestHandler):
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         os.chmod(tmp, 0o444)
         os.replace(tmp, dest)
+        if sha in mirror.lacking:
+            mirror.regained(sha)
         return self.send(200, {"ok": True})
 
     def do_POST(self):

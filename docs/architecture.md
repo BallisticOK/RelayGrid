@@ -37,7 +37,13 @@ One process with a thread per request. From top to bottom:
 ## Copying and takeover
 
 A copy asks for the history after its own last revision, fetches the blobs it lacks, checks them, and applies the rows in order.
-About every hour it compares a digest of its whole file list with the server in charge, and about once a day it reads every blob again and repairs damaged ones.
+The files and their versions are the **manifest**. The one of the server in charge counts. A copy compares a digest of it within a
+minute after a change and at least every hour. If it differs, the copy replays the history, and if that isn't enough it takes over the
+manifest file by file.
+
+Every server, also the one in charge, checks that it really holds what its manifest says: presence and size every hour, every byte once
+a day. A damaged blob moves to `damaged/`. What is missing comes from another server, the one in charge first. If no server has it, the
+hash is in `need` of the manifest, and a machine that still has exactly that version sends it. Checks wait while the grid sleeps.
 
 **Terms** decide who is right. A takeover starts a term higher than any seen before, and the number contains part of a
 checksum of the server's name, so two servers can't start the same one. A server in charge that hears of a higher term steps down.

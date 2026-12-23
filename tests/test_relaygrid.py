@@ -2,7 +2,7 @@
 
     python -m unittest discover -s tests -v
 """
-import functools, hashlib, http.client, http.server, json, os, socket, subprocess, sys, tempfile, threading, time, unittest
+import functools, hashlib, http.client, http.server, json, os, socket, sqlite3, subprocess, sys, tempfile, threading, time, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOKEN = "test-token"
@@ -139,6 +139,72 @@ class Grid(unittest.TestCase):
         os.remove(os.path.join(self.dir, "a", "files", "notes", "x.txt"))
         self.sync("a", "b")
         self.assertIsNone(self.read("b", "notes/x.txt"))
+
+    def blob(self, server, text):
+        sha = hashlib.sha256(text.encode()).hexdigest()
+        return os.path.join(self.dir, server, "blobs", sha[:2], sha)
+
+    def holds(self, server, text):
+        try:
+            with open(self.blob(server, text)) as f:
+                return f.read() == text
+        except FileNotFoundError:
+            return False
+
+    def spoil(self, server, text, new=None):
+        """Damages a stored file (same size, so only reading it shows), or removes it."""
+        p = self.blob(server, text)
+        os.chmod(p, 0o644)
+        if new is None:
+            os.remove(p)
+        else:
+            with open(p, "w") as f:
+                f.write(new)
+
+    def test_servers_repair_their_files(self):
+        self.start("one", "two", "three", first="one", RELAYGRID_COMPARE_AFTER="1")
+        self.write("a", "x.txt", "good text")
+        self.write("a", "y.txt", "other text")
+        self.sync("a")
+        self.until(lambda: self.holds("two", "good text") and self.holds("three", "other text"), "copied")
+        prints = lambda: {self.get(n, "/api/v1/overview")["server"]["manifest"] for n in ("one", "two", "three")}
+        self.until(lambda: len(prints()) == 1 and all(self.get(n, "/api/v1/overview")["server"]["verified"] for n in ("two", "three")), "all show the same manifest")
+        whole = lambda n: self.get(n, "/api/v1/overview")["server"]["lacking"] == 0
+
+        # the server in charge loses a file while running: it notices when somebody asks, and a copy has it
+        self.spoil("one", "good text")
+        sha = os.path.basename(self.blob("one", "good text"))
+        self.req("one", "GET", "/api/v1/blobs/" + sha)
+        self.until(lambda: self.holds("one", "good text") and whole("one"), "the server in charge gets a missing file from a copy")
+        # damaged: whoever gets it makes the server read its own
+        self.spoil("one", "good text", "bad  text")
+        self.client("b")
+        self.until(lambda: self.holds("one", "good text") and whole("one"), "the server in charge replaces a damaged file")
+        self.sync("b")
+        self.assertEqual(self.read("b", "x.txt"), "good text")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "one", "damaged", sha)))
+
+        # damaged while it was off: found at the start
+        self.stop("two")
+        self.spoil("two", "other text", "OTHER TEXT")
+        con = sqlite3.connect(os.path.join(self.dir, "two", "manifest.db"))  # and its manifest is wrong as well
+        con.execute("UPDATE files SET size=1, sha=? WHERE path='x.txt'", ("0" * 64,))
+        con.execute("INSERT INTO files SELECT space, 'ghost.txt', sha, size, mtime, deleted, rev, device, updated FROM files WHERE path='y.txt'")
+        con.commit()
+        con.close()
+        self.start("two", RELAYGRID_COMPARE_AFTER="1")
+        self.until(lambda: self.holds("two", "other text") and whole("two") and len(prints()) == 1, "a copy repairs its files and its manifest")
+
+        # no server has it any more: a PC with that version sends it, one with another version does not
+        for n in ("one", "two", "three"):
+            self.spoil(n, "good text")
+            self.req(n, "GET", "/api/v1/blobs/" + sha)
+        self.until(lambda: self.get("one", "/api/v1/spaces/files/manifest")["need"] == [sha], "the server says what it needs")
+        self.write("b", "x.txt", "different", 60 * 60)
+        os.rename(os.path.join(self.dir, "b", "files", "x.txt"), os.path.join(self.dir, "b", "files", "z.txt"))
+        self.assertFalse(self.holds("one", "good text"))
+        self.sync("a")
+        self.until(lambda: all(self.holds(n, "good text") and whole(n) for n in ("one", "two", "three")), "a PC gives back what every server lost")
 
     def test_joining_with_files_of_its_own(self):
         self.start("one")
