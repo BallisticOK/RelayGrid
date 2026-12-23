@@ -8,10 +8,10 @@ RelayGrid syncs folders between machines through self-hosted servers. Three prog
 
 | Path | What | Language |
 |---|---|---|
-| `server/app.py` | server: storage, API, copying, takeover | Python 3.9+, standard library |
+| `server/app.py` | server: storage, API, copying, takeover | Python 3.11+, standard library |
 | `server/dashboard.html` | dashboard, single file, no build | HTML, CSS, JavaScript |
 | `clients/windows/RelayGrid.cs` | tray app | C# 5 (.NET Framework `csc`) |
-| `clients/python/relaygrid.py` | command-line client | Python 3.9+, standard library |
+| `clients/python/relaygrid.py` | command-line client | Python 3.11+, standard library |
 
 ## Commands
 

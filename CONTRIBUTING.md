@@ -2,7 +2,7 @@
 
 ## Set up
 
-There is nothing to install: Python 3.9+ for the server, the Python client and the tests, and Windows for the tray app.
+There is nothing to install: Python 3.11+ for the server, the Python client and the tests, and Windows for the tray app.
 
 ```sh
 python tools/demo.py                       # a grid with made-up traffic

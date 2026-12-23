@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RelayGrid client for Linux, macOS and Windows. Python 3.9+, standard library only.
+"""RelayGrid client for Linux, macOS and Windows. Python 3.11+, standard library only.
 
   relaygrid.py setup --servers URL[,URL] --token TOKEN [--device NAME] --space id=PATH [--space ...]
   relaygrid.py run                 keep syncing (stop with Ctrl+C; see docs/clients.md for systemd)

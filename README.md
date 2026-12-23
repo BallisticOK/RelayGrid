@@ -71,7 +71,7 @@ Machines talk only to the server in charge. The other servers copy it continuous
 
 ## Try it without installing anything
 
-You need Python 3.9 or newer. This starts two servers and two pretend machines with made-up files:
+You need Python 3.11 or newer. This starts two servers and two pretend machines with made-up files:
 
 ```sh
 git clone https://github.com/BallisticOK/RelayGrid.git

@@ -32,7 +32,7 @@ Files and history are in `./data`. Change `RELAYGRID_NAME` in `compose.yaml` to 
 
 ### Without Docker
 
-The server only needs Python 3.9 or newer.
+The server only needs Python 3.11 or newer.
 
 ```sh
 git clone https://github.com/BallisticOK/RelayGrid.git && cd RelayGrid

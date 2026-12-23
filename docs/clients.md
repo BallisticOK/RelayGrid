@@ -4,7 +4,7 @@ Both clients follow the same rules and share one settings format. Use either on 
 
 | | Windows app | Python client |
 |---|---|---|
-| Runs on | Windows 10 and 11 | Linux, macOS, Windows; Python 3.9+ |
+| Runs on | Windows 10 and 11 | Linux, macOS, Windows; Python 3.11+ |
 | Looks like | an icon next to the clock | a command |
 | Notices local changes | at once | within about 3 seconds |
 | Notices changes elsewhere | at once | at once |
