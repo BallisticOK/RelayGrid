@@ -8,3 +8,7 @@ __pycache__/
 *.exp
 *.asi
 *.log
+
+# notes, set-ups and addresses of your own installation
+private/
+CLAUDE.local.md

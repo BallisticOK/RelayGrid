@@ -2,6 +2,8 @@
 
 Instructions for AI coding agents. People: start with [README.md](README.md). `llms.txt` is an index of all documents.
 
+If `private/README.md` exists, read it too: it describes the owner's own installation. It is git-ignored; never commit or publish anything from it.
+
 ## What this is
 
 RelayGrid syncs folders between machines through self-hosted servers. Three programs, no dependencies:
