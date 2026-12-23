@@ -1,0 +1,34 @@
+{
+  "groups": [
+    {
+      "id": "my-game", "name": "My Game", "description": "Saves, settings and mods",
+      "spaces": { "game": { "label": "Game folder", "retention_days": 90 } },
+      "folders": [
+        { "id": "saves", "name": "Saves", "icon": "save", "space": "game", "match": "^saves/" },
+        { "id": "settings", "name": "Settings", "icon": "sliders", "space": "game", "match": "^settings/" },
+        { "id": "mods", "name": "Mods", "icon": "puzzle", "space": "game", "match": "^mods/" },
+        { "id": "game-files", "name": "Other game files", "short": "Other", "icon": "gamepad", "space": "game", "match": ".*" }
+      ]
+    },
+    {
+      "id": "home", "name": "Home", "description": "Everyday files",
+      "spaces": {
+        "documents": { "label": "Documents", "retention_days": 365 },
+        "photos": { "label": "Photos", "retention_days": 30 }
+      },
+      "folders": [
+        { "id": "documents", "name": "Documents", "icon": "folder", "space": "documents", "match": ".*" },
+        { "id": "photos", "name": "Photos", "icon": "sparkle", "space": "photos", "match": ".*" }
+      ]
+    },
+    {
+      "id": "projects", "name": "Projects", "description": "Things in progress",
+      "spaces": { "projects": { "label": "Projects", "retention_days": 90 } },
+      "folders": [
+        { "id": "website", "name": "Website", "icon": "code", "space": "projects", "match": "^website/" },
+        { "id": "robot", "name": "Robot", "icon": "chip", "space": "projects", "match": "^robot/" },
+        { "id": "projects-other", "name": "Other projects", "short": "Other", "icon": "folder", "space": "projects", "match": ".*" }
+      ]
+    }
+  ]
+}

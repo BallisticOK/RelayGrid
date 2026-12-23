@@ -1,0 +1,10 @@
+.env
+data/
+__pycache__/
+*.pyc
+*.exe
+*.obj
+*.lib
+*.exp
+*.asi
+*.log

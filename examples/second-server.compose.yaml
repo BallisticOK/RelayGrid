@@ -1,0 +1,19 @@
+# A second server that copies the first one live and takes over when it is gone.
+# Use the same RELAYGRID_TOKEN. The first server needs a RELAYGRID_PEERS line too, pointing here.
+# Guide: docs/servers.md
+services:
+  relaygrid:
+    build: https://github.com/BallisticOK/RelayGrid.git#main:server
+    image: relaygrid:local
+    container_name: relaygrid
+    env_file: .env
+    environment:
+      - RELAYGRID_NAME=Nova
+      - RELAYGRID_PRIMARY=http://192.168.1.10:8790         # start as a copy of this one
+      - RELAYGRID_PEERS=Atlas=http://192.168.1.10:8790     # every OTHER server
+      - RELAYGRID_URLS=http://192.168.1.11:8790            # where this one can be reached
+    ports:
+      - 8790:8790
+    volumes:
+      - ./data:/data
+    restart: unless-stopped

@@ -1,0 +1,15 @@
+# RelayGrid, one server. Works with docker compose, Dockge and Portainer.
+# It is built straight from GitHub, so this file and a .env are all you need.
+services:
+  relaygrid:
+    build: https://github.com/BallisticOK/RelayGrid.git#main:server
+    image: relaygrid:local
+    container_name: relaygrid
+    env_file: .env                      # RELAYGRID_TOKEN=...
+    environment:
+      - RELAYGRID_NAME=Atlas            # shown on the dashboard
+    ports:
+      - 8790:8790
+    volumes:
+      - ./data:/data
+    restart: unless-stopped

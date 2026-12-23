@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" role="img" aria-label="RelayGrid: your files, on every machine, live">
+<defs><pattern id="d" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#2a3036"/></pattern>
+<radialGradient id="g"><stop offset="0" stop-color="#ff9a1f" stop-opacity=".35"/><stop offset="1" stop-color="#ff9a1f" stop-opacity="0"/></radialGradient></defs>
+<rect width="1200" height="300" rx="14" fill="#0b0d0f"/><rect width="1200" height="300" rx="14" fill="url(#d)"/>
+<circle cx="880" cy="150" r="190" fill="url(#g)"/>
+<g fill="none" stroke-width="2"><path id="a" d="M640 90C740 90 760 140 830 140" stroke="#8a5a24"/><path id="b" d="M830 162C760 162 740 212 640 212" stroke="#2f6c80"/><path id="c" d="M930 140H1060" stroke="#5e4a86"/><path id="e" d="M1060 162H930" stroke="#5e4a86"/></g>
+<g fill="#ffac47"><path d="M880 96l54 28-54 28-54-28z"/><path d="M826 140l54 28 54-28v14l-54 28-54-28z" opacity=".75"/><path d="M826 166l54 28 54-28v14l-54 28-54-28z" opacity=".5"/></g>
+<g fill="#c08bff"><path d="M1106 112l38 20-38 20-38-20z"/><path d="M1068 144l38 20 38-20v10l-38 20-38-20z" opacity=".7"/><path d="M1068 163l38 20 38-20v10l-38 20-38-20z" opacity=".45"/></g>
+<g fill="none" stroke="#66ddff" stroke-width="3"><rect x="584" y="70" width="50" height="34" rx="4"/><path d="M598 114h22"/><rect x="588" y="194" width="42" height="28" rx="3"/><path d="M578 230h62"/></g>
+<g><rect width="14" height="8" y="-4" rx="2" fill="#ffac47"><animateMotion dur="2.2s" repeatCount="indefinite" rotate="auto"><mpath href="#a"/></animateMotion></rect>
+<rect width="14" height="8" y="-4" rx="2" fill="#66ddff"><animateMotion dur="2.2s" begin=".9s" repeatCount="indefinite" rotate="auto"><mpath href="#b"/></animateMotion></rect>
+<rect width="14" height="8" y="-4" rx="2" fill="#c08bff"><animateMotion dur="1.6s" begin=".5s" repeatCount="indefinite"><mpath href="#c"/></animateMotion></rect>
+<rect width="8" height="8" y="-4" rx="2" fill="#c08bff"><animateMotion dur="1.6s" begin="1.2s" repeatCount="indefinite"><mpath href="#e"/></animateMotion></rect></g>
+<g font-family="Segoe UI,Helvetica,Arial,sans-serif"><text x="56" y="140" font-size="68" font-weight="800" font-style="italic" fill="#fff">RELAY<tspan fill="#ffac47">GRID</tspan></text>
+<text x="58" y="184" font-size="22" fill="#b9c0c7">Your files on every machine, live.</text><text x="58" y="216" font-size="17" fill="#7f8890">Self-hosted sync, history and takeover, for any folder</text></g></svg>

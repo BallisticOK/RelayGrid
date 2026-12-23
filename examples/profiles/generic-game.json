@@ -1,0 +1,9 @@
+{
+  "spaces": {
+    "my-game-saves": { "path": "%USERPROFILE%\\Saved Games\\My Game", "ignore": ["/logs/", "/crashes/"] },
+    "my-game-mods": { "path": "<GAME>\\mods", "ignore": ["*.log", "cache/"] }
+  },
+  "apps": [
+    { "name": "My Game", "processes": ["mygame"], "spaces": ["my-game-saves", "my-game-mods"] }
+  ]
+}

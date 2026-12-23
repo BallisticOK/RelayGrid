@@ -1,0 +1,12 @@
+# systemd user service: ~/.config/systemd/user/relaygrid.service
+# then: systemctl --user enable --now relaygrid
+[Unit]
+Description=RelayGrid folder sync
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/env python3 %h/.local/bin/relaygrid.py run
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

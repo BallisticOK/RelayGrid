@@ -1,0 +1,104 @@
+{
+  "groups": [
+    {
+      "id": "tequila",
+      "name": "Tequila",
+      "description": "Tequila launcher and D3D12 runtime",
+      "spaces": {
+        "tequila-data": {
+          "label": "Launcher data (%APPDATA%\\app.tequila.launcher)",
+          "retention_days": 90
+        },
+        "tequila-install": {
+          "label": "Install folder (Compatibility\\Tequila)",
+          "retention_days": 14
+        }
+      },
+      "folders": [
+        {
+          "id": "saves",
+          "name": "Saves",
+          "icon": "save",
+          "space": "tequila-data",
+          "match": "^data/[^/]+/saves/"
+        },
+        {
+          "id": "game-settings",
+          "name": "Game Settings",
+          "icon": "sliders",
+          "space": "tequila-data",
+          "match": "^data/[^/]+/settings\\.ini$",
+          "short": "Settings"
+        },
+        {
+          "id": "controls",
+          "name": "Controls",
+          "icon": "gamepad",
+          "space": "tequila-data",
+          "match": "^bindings\\.ini$"
+        },
+        {
+          "id": "game-data",
+          "name": "Game Data",
+          "icon": "database",
+          "space": "tequila-data",
+          "match": ".*",
+          "short": "Game data"
+        },
+        {
+          "id": "plugins",
+          "name": "Plugins",
+          "icon": "puzzle",
+          "space": "tequila-install",
+          "match": "^plugins/"
+        },
+        {
+          "id": "mods",
+          "name": "Mods",
+          "icon": "wrench",
+          "space": "tequila-install",
+          "match": "^mods/"
+        },
+        {
+          "id": "scripts",
+          "name": "Scripts",
+          "icon": "code",
+          "space": "tequila-install",
+          "match": "^scripts/"
+        },
+        {
+          "id": "launcher-settings",
+          "name": "Tequila Settings",
+          "icon": "gear",
+          "space": "tequila-install",
+          "match": "^([^/]+\\.(ini|json|env)|profiles/.*)$",
+          "short": "Launcher"
+        },
+        {
+          "id": "upscalers",
+          "name": "Upscalers & Frame Gen",
+          "icon": "sparkle",
+          "space": "tequila-install",
+          "match": "^(dlss|dlss-int8|dlss-nr-compat|fsr|xess|streamline|mfg)/",
+          "short": "Upscalers"
+        },
+        {
+          "id": "sync-tools",
+          "name": "Sync Tools",
+          "icon": "sync",
+          "space": "tequila-install",
+          "match": "^(RelayGrid|GTA6Sync)/",
+          "short": "Sync tools"
+        },
+        {
+          "id": "engine",
+          "name": "Engine & Runtime",
+          "icon": "chip",
+          "space": "tequila-install",
+          "match": ".*",
+          "short": "Engine"
+        }
+      ]
+    }
+  ]
+}

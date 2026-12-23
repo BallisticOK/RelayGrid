@@ -1,0 +1,37 @@
+{
+  "spaces": {
+    "tequila-data": {
+      "path": "%APPDATA%\\app.tequila.launcher",
+      "ignore": [
+        "/cache/",
+        "/logs/",
+        "/webview/",
+        "re:^backup-[^/]*/",
+        "/launcher-config.json",
+        "/data/*/temp/",
+        "/data/*/crashes.log"
+      ]
+    },
+    "tequila-install": {
+      "path": "<TEQUILA>",
+      "ignore": [
+        "*.log",
+        "*.dmp",
+        ".tequila-install.lock",
+        "/RTXMFG-Universal.status.json",
+        "/GTA6-Direct.local.env",
+        "/tequila-capture.txt",
+        "/tequila-real.exe"
+      ]
+    }
+  },
+  "apps": [
+    {
+      "name": "GTA VI",
+      "processes": [
+        "tequila",
+        "game_scarlett_master"
+      ]
+    }
+  ]
+}

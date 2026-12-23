@@ -1,0 +1,36 @@
+# RelayGrid
+
+> Self-hosted folder sync for any files: game saves, mods, documents, projects. Machines sync through a server you own. It keeps old versions, supports several servers with automatic takeover, and shows every transfer on a live map. Python and C#, no dependencies, MIT license.
+
+Key facts: the server listens on port 8790 over plain HTTP and uses one shared token (RELAYGRID_TOKEN). A synced folder is called a space, and has the same id on every machine. When a machine joins, the server's files win and local differences are kept in first-sync-backup. In a conflict the newer file wins and the other is kept in conflicts.
+
+## Use
+
+- [README](README.md): what it does, quick start
+- [Getting started](docs/getting-started.md): server, first machine, next machines
+- [Configuration](docs/configuration.md): all server variables, config.json, ignore rules, watched programs, profiles
+- [Clients](docs/clients.md): Windows app and Python client, commands, exit codes
+- [Dashboard](docs/dashboard.md): the pages
+- [Several servers](docs/servers.md): copies, takeover, updates
+- [Security](docs/security.md): limits, VPN, HTTPS proxy
+- [Troubleshooting](docs/troubleshooting.md): messages and fixes
+
+## Adapt and build
+
+- [Adapting RelayGrid](docs/adapting.md): steps for a new game, app or kind of file
+- [Layouts](docs/layouts.md): layout.json format and icon names
+- [API](docs/api.md): endpoints, status codes, live events, examples
+- [Sync protocol](docs/protocol.md): decision table and the rules a client must follow
+- [Architecture](docs/architecture.md): server parts, database, terms
+
+## Code
+
+- [AGENTS.md](AGENTS.md): rules and commands for coding agents
+- [server/app.py](server/app.py): the server
+- [clients/python/relaygrid.py](clients/python/relaygrid.py): the reference client
+- [tests/test_relaygrid.py](tests/test_relaygrid.py): end-to-end tests
+
+## Optional
+
+- [GTA VI integration](integrations/gta6/README.md): a complete example
+- [Changelog](CHANGELOG.md)

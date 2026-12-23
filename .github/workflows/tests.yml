@@ -1,0 +1,41 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.9", "3.13"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -v
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: clients\windows\build.cmd
+        shell: cmd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RelayGrid.exe
+          path: clients/windows/RelayGrid.exe
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t relaygrid server
+      - run: |
+          docker run -d --name rg -e RELAYGRID_TOKEN=x -p 8790:8790 relaygrid
+          for i in $(seq 20); do curl -sf localhost:8790/api/v1/health && exit 0; sleep 1; done
+          docker logs rg; exit 1

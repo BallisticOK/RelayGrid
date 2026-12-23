@@ -1,0 +1,5 @@
+{
+  "spaces": {
+    "documents": { "path": "%USERPROFILE%\\Documents\\Shared", "ignore": ["~$*", "node_modules/", "*.part"] }
+  }
+}
