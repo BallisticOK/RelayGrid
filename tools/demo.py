@@ -36,7 +36,7 @@ app.host_report = lambda: {"load": (1.9 if me else 1.1) + random.random() * .6, 
 app.Handler.log_message = lambda *x: None
 app.library_rebuild()
 app.mirror.start()
-srv = app.ThreadingHTTPServer(("127.0.0.1", app.PORT), app.Handler)
+srv = app.Server(("127.0.0.1", app.PORT), app.Handler)
 srv.daemon_threads, srv.handle_error = True, lambda *x: None
 if me:
     threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()  # ends with the first one

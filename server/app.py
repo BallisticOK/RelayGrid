@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import socketserver
 import sqlite3
 import threading
 import time
@@ -1105,6 +1106,14 @@ def is_token(x):
     return hmac.compare_digest(str(x).encode("utf-8", "replace"), TOKEN.encode())
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):  # the usual one looks up this computer's name, which can take half a minute on a Mac
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "RelayGrid/" + VERSION
@@ -1506,7 +1515,7 @@ if __name__ == "__main__":
     library_rebuild()
     threading.Thread(target=housekeeping, daemon=True).start()
     mirror.start()
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    srv = Server(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
     print(f"RelayGrid server {VERSION} on :{PORT}, data in {DATA}", flush=True)
     srv.serve_forever()

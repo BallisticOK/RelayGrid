@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed:** the server could take half a minute to start on a Mac.
+
 ## 3.0.0 (2026-12-23)
 
 The first public release. Before this it was called GTA6 Sync and only synced one game.

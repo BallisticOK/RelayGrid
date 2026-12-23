@@ -74,7 +74,8 @@ class Grid(unittest.TestCase):
             except (OSError, KeyError, ValueError):
                 pass
             time.sleep(.15)
-        self.fail("timed out: " + what)
+        logs = "".join(f"\n--- {n}\n" + open(os.path.join(self.dir, n + ".log")).read()[-1500:] for n in self.ports if os.path.exists(os.path.join(self.dir, n + ".log")))
+        self.fail("timed out: " + what + logs)
 
     # -- clients
     def client(self, name, *args, **settings):
