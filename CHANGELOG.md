@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 3.5.1 (2026-12-23)
+
+- **Dashboard:** a page in the background asks the servers nothing, and an open one asks less while they sleep.
+
 ## 3.5.0 (2026-12-23)
 
 - **The servers update themselves:** with `RELAYGRID_UPDATE=github` they install new releases, one after the other, and go back if one fails.

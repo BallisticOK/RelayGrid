@@ -38,7 +38,7 @@ import zlib
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.5.0"
+VERSION = "3.5.1"
 
 
 def env(name, default=""):

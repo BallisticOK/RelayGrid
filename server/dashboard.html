@@ -2412,6 +2412,8 @@ let polling = false;
 async function poll() {
   if (polling) return; polling = true;
   for (;;) {
+    while (document.hidden) await new Promise(r => document.addEventListener("visibilitychange", r, {once: true}));  // a page nobody sees asks nothing
+    if (!data) { polling = false; return; }
     try {
       const w = await getJson(`/api/v1/wait?since=${data.rev}&timeout=25`);
       if (!data){polling=false;return}
@@ -2425,7 +2427,7 @@ async function poll() {
 }
 let timer;
 async function start() {
-  try { await load(); poll(); clearInterval(timer); let beat=0; timer = setInterval(() => document.hidden || (++beat % 3 && view !== "live") || load().catch(() => {}), 10000); }
+  try { await load(); poll(); clearInterval(timer); let beat=0; timer = setInterval(() => document.hidden || (++beat % (data?.sleep?.asleep ? 6 : 3) && (view !== "live" || data?.sleep?.asleep)) || load().catch(() => {}), 10000); }
   catch (e) { if (e.message !== "unauthorized") { $("#app").classList.remove("hidden"); live("off", "Reconnecting"); $("#view").innerHTML = `<div class="card none">Can't reach the server. Trying again every few seconds.</div>`; setTimeout(start, 5000); } }
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden && data) load().catch(() => {}); });
