@@ -1,7 +1,7 @@
 // relaygrid-pause.asi: adds a "RelayGrid" button of its own to GTA VI's pause menu, which opens a
 // full-screen page (VISE plugin, SDK 0.9.5 / ABI 1.10, game build 1.0.2.1 only). The Store is not touched.
 //
-// The page shows the RelayGrid server's status, the machines, recent changes, the synced folders and
+// The page, in the look of the dashboard, shows the servers with their load, the machines, recent changes, the synced folders and
 // their files. It only ever reads (GET requests). The server addresses and token come from
 // %LOCALAPPDATA%\RelayGrid\config.json, which the tray app writes, so nothing secret is stored here.
 //
@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -150,6 +151,7 @@ private:
 
 // ---------------------------------------------------------------- state
 struct Device { std::string name, status; double seen = 0; bool online = false; };
+struct Server { std::string name, state; bool lead = false, online = false; double behind = 0, load = -1, ram = -1, disk = -1, files = 0; };
 struct Folder { std::string id, name, launcher, launcher_name, device; double files = 0, size = 0, updated = 0; };
 struct File { std::string path, device; double size = 0, updated = 0; };
 struct Change { std::string path, launcher, folder, device; double when = 0; bool deleted = false; };
@@ -199,6 +201,7 @@ struct State {
     bool lock_held = false;
     std::string lock_device;
     std::vector<Device> devices;
+    std::vector<Server> servers; // the one in charge first
     std::vector<Folder> folders;
     std::vector<Group> groups;
     double disk_total = 0, versions = 0;
@@ -565,6 +568,19 @@ void fetch_overview(Net& net) {
     g.devices.clear();
     for (const auto& d : j["devices"].arr)
         g.devices.push_back({d["name"].str, d["status"].str, d["seen"].num, d["online"].truthy()});
+    g.servers.clear();
+    const auto add_server = [](const Json& v, const Json& disk, bool online) {
+        const Json& h = v["host"];
+        const auto part = [](double used, double total) { return total > 0 ? std::clamp(used / total, 0.0, 1.0) : -1.0; };
+        g.servers.push_back({v["name"].str, v["state"].str, v["role"].str != "copy", online, v["behind"].num, part(h["load"].num, h["cpus"].num),
+                             part(h["mem_total"].num - h["mem_free"].num, h["mem_total"].num), part(disk["disk_total"].num - disk["disk_free"].num, disk["disk_total"].num), v["files"].num});
+    };
+    Json self = j["server"]; // the server that answered; its own load is beside it, not in it
+    self.obj["host"] = j["host"];
+    if (self["name"].str.empty()) self.obj["name"].str = g.name;
+    add_server(self, j["storage"], true);
+    for (const auto& v : j["servers"].arr) add_server(v, v, v["online"].truthy());
+    std::stable_sort(g.servers.begin(), g.servers.end(), [](const Server& a, const Server& b) { return a.lead && !b.lead; });
     g.folders.clear();
     for (const auto& l : j["launchers"].arr)
         for (const auto& f : l["folders"].arr)
@@ -597,6 +613,7 @@ void fetch_overview(Net& net) {
     g.activity.clear();
     for (const auto& [name, v] : j["activity"]["series"].obj)
         for (const auto& n : v.arr) g.activity[name].push_back(n.num);
+    for (auto& v : g.servers) if (v.files <= 0) for (const auto& f : g.folders) v.files += f.files;
     // Fewer folders or changes than before: keep the selection inside the list.
     g.sel = std::clamp(g.sel, 0, std::max(0, static_cast<int>(g.folders.size()) - 1));
     g.have = true;
@@ -667,10 +684,11 @@ void net_loop() {
 struct Col { float r, g, b, a; };
 constexpr Col rgb(int hex, float a = 1.f) { return {(hex >> 16 & 255) / 255.f, (hex >> 8 & 255) / 255.f, (hex & 255) / 255.f, a}; }
 constexpr Col fade(Col c, float a) { return {c.r, c.g, c.b, c.a * a}; }
-constexpr Col BG0 = rgb(0x241539, .985f), BG1 = rgb(0x0d0b17, .985f), CARD = rgb(0x1d1930), RAISED = rgb(0x2b2546), LINE = rgb(0x3a3456),
-              TEXT = rgb(0xf9f9f9), MUTED = rgb(0xaaa4c4), PINK = rgb(0xff74be), PEACH = rgb(0xffb27a), INK = rgb(0x14121f),
-              GOOD = rgb(0x5eead4), WARN = rgb(0xfbbf24), BAD = rgb(0xfb7185);
-constexpr Col SERIES[] = {rgb(0x338ced), rgb(0xe76624)}; // one per machine; checked for colour blindness on CARD
+// The dashboard's colours: near black, orange for uploads and what is active, cyan for downloads, purple for copies.
+constexpr Col BG0 = rgb(0x0d0f12, .985f), BG1 = rgb(0x070809, .985f), CARD0 = rgb(0x1a1e24), CARD1 = rgb(0x111419), RAISED = rgb(0x262c34), LINE = rgb(0x2f363f),
+              GRID = rgb(0x1f2730), WELL = rgb(0x0c0f13), TEXT = rgb(0xf4f5f6), MUTED = rgb(0xaab3bd), ACCENT = rgb(0xffac47), CYAN = rgb(0x64dcff), PEER = rgb(0xc792ff),
+              INK = rgb(0x14100a), WARN = rgb(0xffc36e), BAD = rgb(0xff8989);
+constexpr Col SERIES[] = {CYAN, ACCENT}; // one per machine
 #define DOT " \xC2\xB7 "
 constexpr int REG = VISE_TEXT_WEIGHT_REGULAR, SEMI = VISE_TEXT_WEIGHT_SEMIBOLD, BOLD = VISE_TEXT_WEIGHT_BOLD;
 constexpr int LEFT = VISE_TEXT_ALIGN_LEFT, RIGHT = VISE_TEXT_ALIGN_RIGHT, CENTER = VISE_TEXT_ALIGN_CENTER;
@@ -753,35 +771,102 @@ void scrollbar(const Pen& p, float x, float y, float h, int scroll, int fit, int
     const float th = std::max(36.f, h * fit / total), ty = y + (h - th) * scroll / (total - fit);
     const bool hot = over(x - 10, y, 26, h);
     p.rect(x, y, 6, h, fade(LINE, .5f), 3);
-    p.rect(x, ty, 6, th, hot ? PINK : MUTED, 3);
+    p.rect(x, ty, 6, th, hot ? ACCENT : MUTED, 3);
     hit(x - 10, y, 26, h, kind);
 }
 
 void circle(const Pen& p, float cx, float cy, float r, Col c) { p.rect(cx - r, cy - r, r * 2, r * 2, c, r); }
 Col mix(Col a, Col b, float t) { return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t}; }
 
-// A sun with slits that widen towards the bottom, drawn line by line so it can fade from peach to pink.
-void draw_sun(const Pen& p, float cx, float cy, float r, float alpha) {
-    const float step = 1 / p.k, top = std::round((cy - r + p.dy) * p.k) / p.k - p.dy; // whole pixels, so strips never overlap
-    for (float y = top; y < cy + r; y += step) {
-        const float m = y + step / 2 - cy, v = (m + r) / (2 * r);
-        if (v < 0 || v > 1 || (v > .56f && std::fmod((v - .56f) * 7.f, 1.f) < .2f + v * .28f)) continue;
-        const float half = std::sqrt(std::max(0.f, r * r - m * m));
-        p.rect(cx - half, y, half * 2, step, fade(mix(PEACH, PINK, std::min(1.f, v * 1.3f)), alpha));
+// A panel like the dashboard's: square, thin border, a bright corner at the top right.
+void card(const Pen& p, float x, float y, float w, float h, Col corner = ACCENT) {
+    p.gradient(x, y, w, h, CARD0, CARD1);
+    p.rect(x, y, w, 1, LINE); p.rect(x, y + h - 1, w, 1, LINE); p.rect(x, y, 1, h, LINE); p.rect(x + w - 1, y, 1, h, LINE);
+    p.rect(x + w - 20, y, 20, 2, corner); p.rect(x + w - 2, y, 2, 20, corner);
+}
+enum Icon { LAYERS, FOLDER_, CLOCK, DISK, SERVER, CHART, PULSE };
+void icon(const Pen& p, float x, float y, Icon i, Col c) { // 24 by 24
+    const float t = 2;
+    const auto l = [&](float a, float b, float d, float e) { p.line(x + a, y + b, x + d, y + e, c, t); };
+    const auto box = [&](float a, float b, float w, float h) { p.rect(x + a, y + b, w, t, c); p.rect(x + a, y + b + h - t, w, t, c); p.rect(x + a, y + b, t, h, c); p.rect(x + a + w - t, y + b, t, h, c); };
+    switch (i) {
+    case LAYERS: l(12, 2, 22, 8); l(22, 8, 12, 14); l(12, 14, 2, 8); l(2, 8, 12, 2); l(2, 13, 12, 19); l(12, 19, 22, 13); break;
+    case FOLDER_: box(2, 7, 20, 14); p.rect(x + 2, y + 4, 9, 3, c); break;
+    case CLOCK: for (int k = 0; k < 16; ++k) { const float a = k * .3927f, b = a + .3927f; l(12 + std::cos(a) * 10, 12 + std::sin(a) * 10, 12 + std::cos(b) * 10, 12 + std::sin(b) * 10); } l(12, 6, 12, 12); l(12, 12, 17, 14); break;
+    case DISK: box(3, 3, 18, 18); p.rect(x + 3, y + 14, 18, t, c); p.rect(x + 15, y + 17, 3, 2, c); break;
+    case SERVER: box(2, 3, 20, 8); box(2, 13, 20, 8); p.rect(x + 5, y + 6, 3, 2, c); p.rect(x + 5, y + 16, 3, 2, c); break;
+    case CHART: l(2, 2, 2, 21); l(2, 21, 22, 21); l(5, 16, 10, 10); l(10, 10, 14, 13); l(14, 13, 21, 4); break;
+    case PULSE: l(1, 12, 7, 12); l(7, 12, 10, 3); l(10, 3, 14, 21); l(14, 21, 17, 12); l(17, 12, 23, 12); break;
     }
 }
+float title(const Pen& p, float x, float y, float w, Icon i, const char* s, const std::string& note = "") { // a panel's heading; gives back where its contents start
+    icon(p, x + 24, y + 18, i, ACCENT);
+    p.text(x + 60, y + 17, s, 20, TEXT, BOLD);
+    if (!note.empty()) p.text(x + w - 28, y + 19, note, 17, MUTED, REG, RIGHT);
+    p.rect(x + 24, y + 56, w - 48, 1, LINE);
+    return y + 68;
+}
+void tag(const Pen& p, float right, float y, const std::string& s, Col c) {
+    const float w = p.width(s, 16, SEMI) + 20;
+    p.rect(right - w, y, w, 26, fade(c, .2f), 3);
+    p.text(right - w / 2, y + 3, s, 16, c, SEMI, CENTER);
+}
+void meter(const Pen& p, float x, float y, float w, const char* name, double v, float grow) {
+    char s[8] = "-";
+    if (v >= 0) std::snprintf(s, sizeof s, "%.0f%%", v * 100);
+    p.text(x, y, name, 15, MUTED);
+    p.text(x + w, y, s, 15, TEXT, SEMI, RIGHT);
+    p.rect(x, y + 22, w, 4, RAISED);
+    if (v > 0) p.rect(x, y + 22, w * static_cast<float>(v) * grow, 4, v > .9 ? BAD : CYAN);
+}
 
-void draw_sky(const Pen& p, float W, ULONGLONG t) {
-    p.gradient(0, 0, W, 1080, BG0, BG1);
-    const float cx = W - 330, cy = 90;
-    for (int i = 9; i > 0; --i) circle(p, cx, cy, 190 + i * 34.f, fade(PINK, .013f));
-    draw_sun(p, cx, cy, 190, .34f);
-    unsigned seed = 7; // the same stars every time
-    const auto rnd = [&] { seed = seed * 1103515245u + 12345u; return (seed >> 16 & 0x7fff) / 32767.f; };
-    for (int i = 0; i < 110; ++i) {
-        const float x = rnd() * W, y = rnd() * rnd() * 1080, s = 1.4f + rnd() * 2, w = .4f + rnd(), ph = rnd() * 7;
-        p.rect(x, y, s, s, fade(TEXT, .22f + .2f * std::sin(static_cast<float>(t % 600000) / 1000.f * w + ph)), s / 2);
+// A flat square seen from the side, as horizontal strips. cy is its middle.
+void diamond(const Pen& p, float cx, float cy, float half, Col top, Col bottom) {
+    const float step = 1 / p.k, h = half / 2;
+    const float from = std::round((cy - h + p.dy) * p.k) / p.k - p.dy; // whole pixels, so strips never overlap
+    for (float y = from; y < cy + h; y += step) {
+        const float v = (y + step / 2 - cy) / h, q = half * (1 - std::fabs(v));
+        if (q > 0) p.rect(cx - q, y, q * 2, step, mix(top, bottom, (v + 1) / 2));
     }
+}
+void logo(const Pen& p, float cx, float cy, float half) {
+    diamond(p, cx, cy + half * .62f, half, rgb(0xa8601a), rgb(0xa8601a));
+    diamond(p, cx, cy + half * .31f, half, rgb(0xd9832a), rgb(0xd9832a));
+    diamond(p, cx, cy, half, rgb(0xffc46f), ACCENT);
+}
+// The dashboard's server: a stack of units with lit edges. cy is the middle of its top.
+void draw_stack(const Pen& p, float cx, float cy, float half, int units, Col c, bool online, ULONGLONG t) {
+    const float a = online ? 1.f : .35f, h = half / 2, unit = half * .2f, gap = half * .06f;
+    const float foot = cy + units * (unit + gap) + h;
+    if (online) for (int i = 0; i < 6; ++i) { // light on the floor
+        const float q = half * (1.12f + i * .11f);
+        for (int s = 0; s < 4; ++s) p.line(cx + (s % 2 ? q : -q), foot - h, cx, foot - h + (s < 2 ? q / 2 : -q / 2), fade(c, .15f - i * .022f), 3);
+    }
+    for (int i = units - 1; i >= 0; --i) {
+        const float y = cy + i * (unit + gap) + unit / 2;
+        p.line(cx - half, y, cx, y + h, fade(rgb(0x2a2119), 1), unit + 2);
+        p.line(cx, y + h, cx + half, y, fade(rgb(0x1b1712), 1), unit + 2);
+        p.line(cx - half, y - unit / 2, cx, y + h - unit / 2, fade(c, .8f * a), 1.6f);
+        p.line(cx, y + h - unit / 2, cx + half, y - unit / 2, fade(c, .5f * a), 1.6f);
+        for (int s = 0; s < 3; ++s) { // small lights, some of them blinking
+            const float q = .18f + s * .11f;
+            const bool lit = online && (s || (t / 260 + i * 5) % 7 > 1);
+            p.rect(cx + half * q, y + h * (1 - q) - 1.5f, 5, 3, fade(lit ? c : MUTED, lit ? 1.f : .3f));
+        }
+        p.line(cx - half * .8f, y + h * .2f, cx - half * .3f, y + h * .7f, fade(c, .35f * a), 2);
+    }
+    diamond(p, cx, cy, half, fade(mix(c, TEXT, .3f), a), fade(c, a));
+    diamond(p, cx, cy, half * .8f, fade(mix(c, INK, .22f), a), fade(mix(c, INK, .4f), a));
+    diamond(p, cx, cy + half * .07f, half * .36f, fade(TEXT, .55f * a), fade(TEXT, .55f * a));
+    diamond(p, cx, cy - half * .07f, half * .36f, fade(TEXT, a), fade(TEXT, a));
+}
+
+void draw_background(const Pen& p, float W) {
+    p.gradient(0, 0, W, 1080, BG0, BG1);
+    for (int i = 0; i < 8; ++i) circle(p, W - 260, 60, 120 + i * 60.f, fade(ACCENT, .007f));
+}
+void dots(const Pen& p, float x, float y, float w, float h) {
+    for (float q = y + 16; q < y + h - 8; q += 26) for (float o = x + 16; o < x + w - 8; o += 26) p.rect(o, q, 2, 2, fade(TEXT, .07f));
 }
 
 // Numbers roll up when the page opens.
@@ -794,207 +879,283 @@ void draw_group(const Pen& p, const Group& c, float x, float y, float w, double 
     if (c.updates) head += count_text(c.updates) + (c.updates == 1 ? " update" : " updates");
     if (c.updates && c.deletions) head += ", ";
     if (c.deletions) head += count_text(c.deletions) + (c.deletions == 1 ? " deletion" : " deletions");
-    machine_dot(p, x, y + 9, c.device);
-    p.text(x + w, y, when, 18, MUTED, REG, RIGHT);
-    p.text(x + 26, y - 1, p.fit(head, 20, SEMI, w - 46 - p.width(when, 18, REG)), 20, TEXT, SEMI);
-    p.text(x + 26, y + 26, p.fit(c.device + DOT + c.names, 17, REG, w - 26), 17, MUTED);
+    machine_dot(p, x, y + 8, c.device);
+    p.text(x + w, y, when, 17, MUTED, REG, RIGHT);
+    p.text(x + 24, y - 1, p.fit(head, 19, SEMI, w - 44 - p.width(when, 17, REG)), 19, TEXT, SEMI);
+    p.text(x + 24, y + 25, p.fit(c.device + DOT + c.names, 16, REG, w - 24), 16, MUTED);
 }
 
-void draw_machine(const Pen& p, float cx, float cy, const Device& d, bool playing, ULONGLONG t) {
-    const int slot = machine_slot(d.name);
-    const Col c = fade(slot >= 0 && slot < 2 ? SERIES[slot] : MUTED, d.online ? 1.f : .5f);
-    if (playing) {
-        const float beat = (t % 1600) / 1600.f;
-        circle(p, cx, cy, 38 + beat * 26, fade(PINK, .28f * (1 - beat)));
+struct Spot { float x, y; };
+// A curve from a to b with small lights travelling along it.
+void flow(const Pen& p, Spot a, Spot b, float bend, Col c, bool on, bool busy, float shift, ULONGLONG t) {
+    const Spot m{(a.x + b.x) / 2, (a.y + b.y) / 2 + bend};
+    const auto at = [&](float q) { const float o = 1 - q; return Spot{o * o * a.x + 2 * o * q * m.x + q * q * b.x, o * o * a.y + 2 * o * q * m.y + q * q * b.y}; };
+    for (int s = 0; s < 40; ++s) {
+        if (!on && s % 2) continue;
+        const Spot q = at(s / 40.f), e = at((s + 1) / 40.f);
+        p.line(q.x, q.y, e.x, e.y, on ? fade(c, .5f) : LINE, 2);
     }
-    circle(p, cx, cy, 38, playing ? PINK : c);
-    circle(p, cx, cy, 35, RAISED);
+    if (!on) return;
+    for (const float q : {.28f, .72f}) { // which way it goes
+        const Spot o = at(q), f = at(q + .02f);
+        const float l = std::max(.01f, std::hypot(f.x - o.x, f.y - o.y)), dx = (f.x - o.x) / l * 8, dy = (f.y - o.y) / l * 8;
+        p.line(o.x - dx - dy * .8f, o.y - dy + dx * .8f, o.x, o.y, c, 2.5f);
+        p.line(o.x - dx + dy * .8f, o.y - dy - dx * .8f, o.x, o.y, c, 2.5f);
+    }
+    const ULONGLONG lap = busy ? 1600 : 4200;
+    const float head = std::fmod((t % lap) / static_cast<float>(lap) + shift, 1.f);
+    for (int tail = 6; tail >= 0; --tail) {
+        const float q = head - .012f * tail;
+        if (q > 0) { const Spot o = at(q); circle(p, o.x, o.y, 4.5f - tail * .5f, fade(mix(c, TEXT, tail ? 0.f : .6f), 1.f - tail * .14f)); }
+    }
+}
+
+void draw_machine(const Pen& p, float cx, float cy, const Device& d, bool playing) {
+    const int slot = machine_slot(d.name);
+    const Col c = fade(slot >= 0 && slot < 2 ? SERIES[slot] : MUTED, d.online ? 1.f : .45f);
     std::string low = d.name;
     for (char& q : low) q = static_cast<char>(std::tolower(static_cast<unsigned char>(q)));
+    p.rect(cx - 38, cy - 34, 76, 68, WELL);
+    for (const int s : {-1, 1}) { // corner marks
+        p.rect(s < 0 ? cx - 38 : cx + 22, cy - 34, 16, 2, c); p.rect(s < 0 ? cx - 38 : cx + 36, cy - 34, 2, 16, c);
+        p.rect(s < 0 ? cx - 38 : cx + 22, cy + 32, 16, 2, c); p.rect(s < 0 ? cx - 38 : cx + 36, cy + 18, 2, 16, c);
+    }
     if (low.find("laptop") != std::string::npos) {
-        p.rect(cx - 13, cy - 12, 26, 18, c, 3); p.rect(cx - 10, cy - 9, 20, 12, RAISED, 1); p.rect(cx - 18, cy + 8, 36, 4, c, 2);
+        p.rect(cx - 17, cy - 16, 34, 23, c, 2); p.rect(cx - 14, cy - 13, 28, 17, WELL); p.rect(cx - 24, cy + 9, 48, 5, c, 2);
     } else {
-        p.rect(cx - 17, cy - 14, 34, 22, c, 3); p.rect(cx - 14, cy - 11, 28, 16, RAISED, 1); p.rect(cx - 2, cy + 8, 4, 6, c); p.rect(cx - 9, cy + 13, 18, 3, c, 1);
+        p.rect(cx - 24, cy - 18, 34, 25, c, 2); p.rect(cx - 21, cy - 15, 28, 19, WELL); p.rect(cx - 9, cy + 7, 4, 7, c); p.rect(cx - 16, cy + 14, 18, 3, c);
+        p.rect(cx + 14, cy - 18, 12, 35, c, 2); p.rect(cx + 17, cy - 14, 6, 2, WELL); p.rect(cx + 17, cy - 9, 6, 2, WELL);
     }
-    p.text(cx, cy + 48, p.fit(d.name, 20, SEMI, 190), 20, TEXT, SEMI, CENTER);
-    p.text(cx, cy + 75, playing ? "Playing" : d.online ? "Online" : "Offline", 17, playing ? PINK : d.online ? GOOD : MUTED, REG, CENTER);
+    p.text(cx - 54, cy - 24, p.fit(d.name, 20, SEMI, 170), 20, TEXT, SEMI, RIGHT);
+    const Col sc = playing || d.online ? ACCENT : MUTED;
+    p.text(cx - 54, cy + 3, playing ? "Playing" : d.online ? "Online" : "Offline", 17, sc, REG, RIGHT);
 }
 
-// The machines around the server, with pulses along the lines that are in use.
+std::string server_words(const Server& s) {
+    if (!s.online) return "Offline";
+    if (s.lead) return "In charge";
+    if (s.behind > 0) return count_text(s.behind) + " behind";
+    return s.state == "in sync" ? "Full copy" : s.state == "stopped" ? "Stopped" : "Copying";
+}
+
+// PCs on the left, the server in charge in the middle, its copies on the right.
 void draw_map(const Pen& p, float x, float y, float w, float h, ULONGLONG t) {
-    const float cx = x + w / 2, cy = y + h / 2 - 22;
-    const int n = std::min(4, static_cast<int>(g.devices.size())), left = (n + 1) / 2;
-    struct Spot { float x, y; };
-    Spot at[4]{};
+    dots(p, x, y, w, h);
+    const bool up = g.error.empty();
+    const float cx = x + w * .54f, cy = y + h * .3f, half = 84, mid = cy + 70;
+    const int n = std::min(3, static_cast<int>(g.devices.size())), copies = std::min(3, static_cast<int>(g.servers.size()) - 1);
+    const auto spread = [&](int i, int of, float step) { return y + h / 2 + (i - (of - 1) / 2.f) * step; };
     for (int i = 0; i < n; ++i) {
-        const bool l = i < left;
-        const int side = l ? left : n - left, k = l ? i : i - left;
-        at[i] = {l ? x + 110 : x + w - 110, side == 1 ? cy : cy + (k ? 62.f : -62.f)};
-        const auto& d = g.devices[i];
-        const bool playing = g.lock_held && g.lock_device == d.name;
-        const float mx = (at[i].x + cx) / 2, my = (at[i].y + cy) / 2 + ((i % 2 == 0) == l ? -46.f : 46.f);
-        const auto curve = [&](float q) { const float o = 1 - q; return Spot{o * o * at[i].x + 2 * o * q * mx + q * q * cx, o * o * at[i].y + 2 * o * q * my + q * q * cy}; };
-        for (int s = 0; s < 64; ++s) {
-            if (!d.online && s % 3) continue;
-            const Spot q = curve(s / 64.f), r = curve((s + 1) / 64.f);
-            p.line(q.x, q.y, r.x, r.y, fade(rgb(0x5b5287), d.online ? 1.f : .6f), 2);
-        }
-        if (!d.online) continue;
-        const int slot = machine_slot(d.name);
-        const Col c = playing ? PINK : slot >= 0 && slot < 2 ? SERIES[slot] : MUTED;
-        const ULONGLONG lap = playing ? 1700 : 3800;
-        for (int s = 0; s < 3; ++s) {
-            float q = std::fmod((t % lap) / static_cast<float>(lap) + s / 3.f, 1.f);
-            if (s == 1) q = 1 - q; // changes travel both ways
-            for (int tail = 5; tail >= 0; --tail) {
-                const float b = q + (s == 1 ? .012f : -.012f) * tail;
-                if (b < 0 || b > 1) continue;
-                const Spot o = curve(b);
-                circle(p, o.x, o.y, 5.f - tail * .6f, fade(c, 1.f - tail * .17f));
-            }
-        }
+        const float my = spread(i, n, 118);
+        const bool on = up && g.devices[i].online, playing = g.lock_held && g.lock_device == g.devices[i].name;
+        const float to = mid + (i - (n - 1) / 2.f) * 40;
+        flow(p, {x + 270, my - 9}, {cx - half - 14, to - 8}, -14, ACCENT, on, false, i * .37f, t);
+        flow(p, {cx - half - 14, to + 10}, {x + 270, my + 11}, 14, CYAN, on, false, i * .37f + .5f, t);
+        draw_machine(p, x + 222, my, g.devices[i], playing);
     }
-    circle(p, cx, cy, 72, CARD);
-    for (int i = 0; i < 28; ++i) {
-        const float a = i / 28.f * 6.28318f + (t % 60000) / 60000.f * 6.28318f;
-        circle(p, cx + std::cos(a) * 68, cy + std::sin(a) * 68, 1.7f, rgb(0x6a609a));
+    for (int i = 0; i < copies; ++i) {
+        const Server& s = g.servers[i + 1];
+        const float sy = spread(i, copies, 128), sx = x + w - 200, to = mid + (i - (copies - 1) / 2.f) * 40;
+        flow(p, {cx + half + 14, to}, {sx - 56, sy}, i * 2 < copies - 1 ? -10.f : 10.f, PEER, up && s.online, s.behind > 0, i * .41f, t);
+        draw_stack(p, sx, sy - 18, 38, 4, PEER, up && s.online, t);
+        p.text(sx + 54, sy - 24, p.fit(s.name, 20, SEMI, 135), 20, TEXT, SEMI);
+        p.text(sx + 54, sy + 3, server_words(s), 17, !s.online ? MUTED : s.behind > 0 ? WARN : PEER);
     }
-    draw_sun(p, cx, cy, 52, 1);
-    p.text(cx, cy + 80, p.fit(g.name, 21, SEMI, 220), 21, TEXT, SEMI, CENTER);
-    p.text(cx, cy + 108, "Revision " + count_text(g.rev), 17, MUTED, REG, CENTER);
-    for (int i = 0; i < n; ++i) draw_machine(p, at[i].x, at[i].y, g.devices[i], g.lock_held && g.lock_device == g.devices[i].name, t);
+    draw_stack(p, cx, cy, half, 5, ACCENT, up, t);
+    const std::string name = g.servers.empty() ? g.name : g.servers[0].name;
+    p.text(cx, y + h - 62, p.fit(name, 22, BOLD, 260), 22, TEXT, BOLD, CENTER);
+    p.text(cx, y + h - 34, "Revision " + count_text(g.rev), 16, ACCENT, REG, CENTER);
 }
 
-void draw_overview(const Pen& p, float x, float y, float w, float h, double now, float grow, ULONGLONG t) {
-    const float gap = 20, lw = (w - gap) * .6f, rx = x + lw + gap, rw = w - lw - gap;
-    double files = 0;
-    const Folder* last = nullptr;
-    for (const auto& f : g.folders) { files += f.files; if (!last || f.updated > last->updated) last = &f; }
-
-    const float ah = 390, say = w * .4f;
-    p.rect(x, y, w, ah, CARD, 20);
-    std::string head = "Everything is in sync", sub = last && last->updated > 0 ? "Last change " + ago(now, last->updated) + ", in " + last->name + " from " + last->device : "Nothing has synced yet";
-    int behind = 0;
-    for (const auto& d : g.devices) if (d.online && !d.status.starts_with("in sync")) ++behind;
-    if (!g.error.empty()) { head = g.name + " is offline"; sub = "Showing what it sent last"; }
-    else if (g.lock_held) { head = "Playing on " + g.lock_device; sub = "Saves upload as the game writes them"; }
-    else if (behind) { head = "Catching up"; sub = "Some changes still have to sync"; }
-    p.text(x + 36, y + 90, p.fit(head, 48, BOLD, say - 40), 48, TEXT, BOLD);
-    p.text(x + 36, y + 158, p.fit(sub, 21, REG, say - 40), 21, MUTED);
-    draw_map(p, x + say, y, w - say, 288, t);
-    const std::pair<const char*, std::string> stats[] = {{"Files synced", count_text(rolled(files, grow))}, {"Versions in history", count_text(rolled(g.versions, grow))},
-                                                         {"Stored, with history", size_text(rolled(g.stored_bytes, grow))}, {"Free on the server", size_text(rolled(g.free_bytes, grow))}};
-    p.rect(x, y + 288, w, 1, LINE);
-    for (int i = 0; i < 4; ++i) {
-        const float sx = x + 36 + (w - 72) * i / 4;
-        p.text(sx, y + 304, stats[i].second, 34, TEXT, BOLD);
-        p.text(sx, y + 348, stats[i].first, 18, MUTED);
-    }
-
-    // activity: one strip per machine, each with its own peak written beside it
-    const float cy = y + ah + gap, ch = h - ah - gap;
-    p.rect(x, cy, lw, ch, CARD, 20);
-    p.text(x + 32, cy + 22, "File changes, last 48 hours", 24, TEXT, BOLD);
+void draw_chart(const Pen& p, float x, float y, float w, float h, float grow) { // one strip per machine, each with its own peak
+    const float top = title(p, x, y, w, CHART, "FILE CHANGES", "48 hours"), foot = y + h - 42;
     const int n = std::min(2, static_cast<int>(g.activity.size()));
-    const float top = cy + 70, foot = cy + ch - 46, sh = n ? (foot - top) / n : 0;
+    const float sh = n ? (foot - top) / n : 0, gw = w - 48;
+    for (int i = 0; i <= 8; ++i) p.rect(x + 24 + gw * i / 8, top, 1, foot - top, GRID);
     int slot = 0;
     for (const auto& [name, v] : g.activity) {
         if (slot >= n) break;
-        const float sy = top + sh * slot, base = sy + sh - 14, bh = base - sy - 38;
+        const float sy = top + sh * slot, base = sy + sh - 4, bh = base - sy - 34;
         double peak = 0, sum = 0;
         for (double q : v) { peak = std::max(peak, q); sum += q; }
-        machine_dot(p, x + 32, sy + 8, name);
-        p.text(x + 52, sy, name, 19, TEXT, SEMI);
-        p.text(x + lw - 32, sy, count_text(sum) + " changes, busiest hour " + count_text(peak), 18, MUTED, REG, RIGHT);
-        const float bw = (lw - 64) / std::max<std::size_t>(1, v.size());
-        p.rect(x + 32, base, lw - 64, 1, LINE);
+        p.rect(x + 24, base, gw, 1, LINE);
+        machine_dot(p, x + 32, sy + 9, name);
+        p.text(x + 50, sy + 2, p.fit(name, 17, SEMI, gw * .4f), 17, TEXT, SEMI);
+        p.text(x + w - 30, sy + 2, count_text(sum) + " changes" DOT "peak " + count_text(peak), 16, MUTED, REG, RIGHT);
+        const float bw = gw / std::max<std::size_t>(1, v.size());
         for (std::size_t i = 0; i < v.size() && peak > 0; ++i) {
             if (v[i] <= 0) continue;
-            const float q = std::max(4.f, static_cast<float>(bh * v[i] / peak)) * grow, bx = x + 32 + bw * i;
-            p.rect(bx + 1, base - q, std::max(2.f, bw - 2), q, SERIES[slot], std::min(4.f, q / 2));
-            if (over(bx, sy + 30, bw, base - sy - 30)) {
+            const float q = std::max(4.f, static_cast<float>(bh * v[i] / peak)) * grow, bx = x + 24 + bw * i;
+            p.rect(bx + 1, base - q, std::max(2.f, bw - 2), q, SERIES[slot], 1);
+            if (over(bx, sy + 28, bw, base - sy - 28)) {
                 const std::string s = count_text(v[i]) + " in this hour";
-                const float tw = p.width(s, 17, SEMI) + 24, tx = std::min(bx + bw + 6, x + lw - 32 - tw);
-                p.rect(tx, sy + 34, tw, 32, INK, 8);
-                p.text(tx + 12, sy + 39, s, 17, TEXT, SEMI);
+                const float tw = p.width(s, 16, SEMI) + 24, tx = std::min(bx + bw + 6, x + w - 26 - tw);
+                p.rect(tx, sy + 32, tw, 30, WELL); p.rect(tx, sy + 32, 3, 30, SERIES[slot]);
+                p.text(tx + 13, sy + 37, s, 16, TEXT, SEMI);
             }
         }
         ++slot;
     }
-    p.text(x + 32, foot + 6, "48 h ago", 17, MUTED);
-    p.text(x + lw / 2, foot + 6, "24 h ago", 17, MUTED, REG, CENTER);
-    p.text(x + lw - 32, foot + 6, "now", 17, MUTED, REG, RIGHT);
+    p.text(x + 24, foot + 9, "48 h ago", 16, MUTED);
+    p.text(x + w / 2, foot + 9, "24 h ago", 16, MUTED, REG, CENTER);
+    p.text(x + w - 24, foot + 9, "now", 16, MUTED, REG, RIGHT);
+}
 
-    p.rect(rx, cy, rw, ch, CARD, 20);
-    p.text(rx + 28, cy + 22, "Latest changes", 24, TEXT, BOLD);
-    const int fitn = std::max(0, static_cast<int>((ch - 80) / 72));
-    for (int i = 0; i < std::min(fitn, static_cast<int>(g.groups.size())); ++i) draw_group(p, g.groups[i], rx + 28, cy + 74 + 72.f * i, rw - 56, now);
+void draw_servers(const Pen& p, float x, float y, float w, float h, float grow) {
+    int online = 0;
+    for (const auto& s : g.servers) online += s.online;
+    const float top = title(p, x, y, w, SERVER, "SYNC SERVERS", std::to_string(online) + " / " + std::to_string(g.servers.size()) + " online");
+    const float row = 104;
+    for (int i = 0; i < std::min(static_cast<int>((y + h - top) / row), static_cast<int>(g.servers.size())); ++i) {
+        const Server& s = g.servers[i];
+        const float ry = top + row * i;
+        if (i) p.rect(x + 24, ry - 4, w - 48, 1, LINE);
+        const Col c = s.lead ? ACCENT : PEER;
+        icon(p, x + 26, ry + 10, SERVER, s.online ? c : MUTED);
+        p.text(x + 66, ry + 9, p.fit(s.name, 20, SEMI, w - 240), 20, TEXT, SEMI);
+        tag(p, x + w - 26, ry + 9, server_words(s), !s.online ? BAD : s.behind > 0 ? WARN : c);
+        const float mw = (w - 66 - 26 - 40) / 3;
+        meter(p, x + 66, ry + 46, mw, "Load", s.online ? s.load : -1, grow);
+        meter(p, x + 66 + mw + 20, ry + 46, mw, "RAM", s.online ? s.ram : -1, grow);
+        meter(p, x + 66 + (mw + 20) * 2, ry + 46, mw, "Disk", s.disk, grow);
+    }
+}
+
+void draw_overview(const Pen& p, float x, float y, float w, float h, double now, float grow, ULONGLONG t) {
+    const float gap = 16;
+    double files = 0;
+    const Folder* last = nullptr;
+    for (const auto& f : g.folders) { files += f.files; if (!last || f.updated > last->updated) last = &f; }
+
+    const float ah = 356, say = w * .37f;
+    card(p, x, y, w, ah);
+    std::string head = "Everything is in sync", sub = last && last->updated > 0 ? "Last change " + ago(now, last->updated) + ", in " + last->name + " from " + last->device + "." : "Nothing has synced yet.", more;
+    int behind = 0;
+    bool paused = false;
+    for (const auto& d : g.devices) {
+        if (d.online && !d.status.starts_with("in sync")) ++behind;
+        if (g.lock_device == d.name && d.status.find("syncs when") != std::string::npos) paused = true;
+    }
+    if (!g.error.empty()) { head = g.name + " is offline"; more = "Showing what it sent last."; }
+    else if (g.lock_held) { head = "Playing on " + g.lock_device; more = paused ? "Syncing is paused so it can't slow the game down. Your saves are sent when you quit." : "Saves upload as the game writes them."; }
+    else if (behind) { head = "Catching up"; more = "Some changes still have to sync."; }
+    icon(p, x + 36, y + 84, PULSE, ACCENT);
+    p.text(x + 70, y + 84, "SYNC STATUS", 18, ACCENT, SEMI);
+    p.text(x + 36, y + 120, p.fit(head, 44, BOLD, say - 40), 44, TEXT, BOLD);
+    float ly = y + 186;
+    std::string line; // wrapped by hand: the overlay has no paragraphs
+    const auto flush = [&] { if (!line.empty()) p.text(x + 36, ly, line, 19, MUTED); ly += 28; line.clear(); };
+    for (std::size_t i = 0; i < more.size();) {
+        const std::size_t e = std::min(more.find(' ', i), more.size());
+        const std::string word = more.substr(i, e - i);
+        if (!line.empty() && p.width(line + " " + word, 19, REG) > say - 60) flush();
+        line += (line.empty() ? "" : " ") + word;
+        i = e + 1;
+    }
+    if (!line.empty()) flush();
+    p.text(x + 36, ly, p.fit(sub, 19, REG, say - 40), 19, MUTED);
+    draw_map(p, x + say, y + 1, w - say - 1, ah - 2, t);
+
+    const float sy = y + ah + gap, sh = 88, sw = (w - gap * 3) / 4;
+    const std::tuple<Icon, const char*, std::string> stats[] = {{FOLDER_, "Synced files", count_text(rolled(files, grow))}, {CLOCK, "File versions", count_text(rolled(g.versions, grow))},
+                                                                {LAYERS, "With history", size_text(rolled(g.stored_bytes, grow))}, {DISK, "Free space", size_text(rolled(g.free_bytes, grow))}};
+    for (int i = 0; i < 4; ++i) {
+        const float cx = x + (sw + gap) * i;
+        const Col c = i % 2 ? CYAN : ACCENT;
+        card(p, cx, sy, sw, sh, c);
+        p.rect(cx + 20, sy + 20, 48, 48, WELL);
+        icon(p, cx + 32, sy + 32, std::get<0>(stats[i]), c);
+        p.text(cx + 86, sy + 14, std::get<1>(stats[i]), 17, MUTED);
+        p.text(cx + 86, sy + 36, std::get<2>(stats[i]), 30, TEXT, BOLD);
+    }
+
+    const float by = sy + sh + gap, bh = y + h - by, cw = (w - gap * 2) / 3;
+    card(p, x, by, cw, bh);
+    draw_servers(p, x, by, cw, bh, grow);
+    card(p, x + cw + gap, by, cw, bh, CYAN);
+    draw_chart(p, x + cw + gap, by, cw, bh, grow);
+    const float rx = x + (cw + gap) * 2;
+    card(p, rx, by, cw, bh);
+    const float top = title(p, rx, by, cw, CLOCK, "LATEST CHANGES") + 6;
+    for (int i = 0; i < std::min(static_cast<int>((by + bh - top) / 64), static_cast<int>(g.groups.size())); ++i) draw_group(p, g.groups[i], rx + 26, top + 64.f * i, cw - 54, now);
 }
 
 void draw_storage(const Pen& p, float x, float y, float w, float h, float grow) {
-    const float gap = 20, lw = (w - gap) * .62f, rx = x + lw + gap, rw = w - lw - gap;
-    p.rect(x, y, lw, h, CARD, 20);
-    p.text(x + 32, y + 24, "Space by folder", 24, TEXT, BOLD);
+    const float gap = 16, lw = (w - gap) * .62f, rx = x + lw + gap, rw = w - lw - gap;
+    card(p, x, y, lw, h);
+    const float top = title(p, x, y, lw, FOLDER_, "SPACE BY FOLDER") + 10;
     std::vector<const Folder*> by;
     for (const auto& f : g.folders) by.push_back(&f);
     std::sort(by.begin(), by.end(), [](const Folder* a, const Folder* b) { return a->size > b->size; });
-    const int n = std::min(static_cast<int>(by.size()), static_cast<int>((h - 90) / 62));
+    const int n = std::min(static_cast<int>(by.size()), static_cast<int>((y + h - top) / 58));
     for (int i = 0; i < n; ++i) {
-        const float ry = y + 84 + 62.f * i, bx = x + 300, room = lw - 300 - 150;
-        p.text(x + 32, ry, p.fit(by[i]->name, 21, SEMI, 255), 21, TEXT, SEMI);
-        p.text(x + lw - 32, ry, size_text(by[i]->size), 20, TEXT, REG, RIGHT);
+        const float ry = top + 58.f * i, bx = x + 300, room = lw - 300 - 150;
+        p.text(x + 28, ry, p.fit(by[i]->name, 20, SEMI, 255), 20, TEXT, SEMI);
+        p.text(x + lw - 28, ry, size_text(by[i]->size), 19, TEXT, REG, RIGHT);
         const float full = by[0]->size > 0 ? static_cast<float>(room * by[i]->size / by[0]->size) : 0;
-        p.rect(bx, ry + 6, std::max(3.f, full * grow), 16, SERIES[0], std::min(4.f, std::max(3.f, full * grow) / 2));
+        p.rect(bx, ry + 7, room, 12, WELL);
+        p.rect(bx, ry + 7, std::max(3.f, full * grow), 12, i ? CYAN : ACCENT);
     }
-    p.rect(rx, y, rw, 330, CARD, 20);
-    p.text(rx + 32, y + 24, "Server disk", 24, TEXT, BOLD);
-    p.text(rx + 32, y + 74, size_text(rolled(g.free_bytes, grow)) + " free", 46, TEXT, BOLD);
+    const float dh = 300;
+    card(p, rx, y, rw, dh, CYAN);
+    const float dy = title(p, rx, y, rw, DISK, "SERVER DISK", g.name);
+    p.text(rx + 28, dy + 2, size_text(rolled(g.free_bytes, grow)) + " free", 40, TEXT, BOLD);
     const double used = std::max(0.0, g.disk_total - g.free_bytes);
     const float part = g.disk_total > 0 ? static_cast<float>(used / g.disk_total) : 0;
-    p.rect(rx + 32, y + 152, rw - 64, 16, RAISED, 8);
-    p.rect(rx + 32, y + 152, std::max(16.f, (rw - 64) * part * grow), 16, part > .9f ? BAD : part > .75f ? WARN : SERIES[0], 8);
-    p.text(rx + 32, y + 186, p.fit(count_text(std::round(part * 100)) + "% of " + size_text(g.disk_total) + " is used by everything on " + g.name, 19, REG, rw - 64), 19, MUTED);
-    p.rect(rx + 32, y + 232, rw - 64, 1, LINE);
-    p.text(rx + 32, y + 252, size_text(g.stored_bytes), 28, TEXT, BOLD);
-    p.text(rx + 32, y + 288, p.fit("Sync files, including " + count_text(g.versions) + " versions of history", 18, REG, rw - 64), 18, MUTED);
+    p.rect(rx + 28, dy + 64, rw - 56, 12, WELL);
+    p.rect(rx + 28, dy + 64, (rw - 56) * part * grow, 12, part > .9f ? BAD : part > .75f ? WARN : CYAN);
+    p.text(rx + 28, dy + 90, p.fit(count_text(std::round(part * 100)) + "% of " + size_text(g.disk_total) + " is used by everything on it", 18, REG, rw - 56), 18, MUTED);
+    p.rect(rx + 28, dy + 128, rw - 56, 1, LINE);
+    p.text(rx + 28, dy + 142, size_text(g.stored_bytes), 28, TEXT, BOLD);
+    p.text(rx + 28, dy + 180, p.fit("Sync files, with " + count_text(g.versions) + " versions of history", 18, REG, rw - 56), 18, MUTED);
+    card(p, rx, y + dh + gap, rw, h - dh - gap);
+    draw_servers(p, rx, y + dh + gap, rw, h - dh - gap, grow);
+}
+
+// The row that is selected: orange when the keys move it, grey when they are in the other list.
+void selection(const Pen& p, float x, float y, float w, float h, bool active) {
+    p.rect(x, y, w, h, active ? fade(ACCENT, .17f) : RAISED);
+    p.rect(x, y, 4, h, active ? ACCENT : MUTED);
 }
 
 void draw_files(const Pen& p, float x, float y, float w, float h, double now, float dt) {
     static float folder_y = -1, file_y = -1;
-    const float gap = 20, lw = std::min(520.f, w * .36f), rx = x + lw + gap, rw = w - lw - gap;
+    const float gap = 16, lw = std::min(520.f, w * .36f), rx = x + lw + gap, rw = w - lw - gap;
     constexpr float FR = 76, RR = 58;
 
-    p.rect(x, y, lw, h, CARD, 20);
+    card(p, x, y, lw, h);
     g.folders_fit = std::max(1, static_cast<int>((h - 24) / FR));
     g.scroll = std::clamp(g.scroll, 0, std::max(0, static_cast<int>(g.folders.size()) - g.folders_fit));
     if (!g.folders.empty() && g.sel >= g.scroll && g.sel < g.scroll + g.folders_fit) {
         glide(folder_y, y + 12 + FR * (g.sel - g.scroll), dt);
-        p.rect(x + 12, folder_y, lw - 36, FR - 4, g.pane == 0 ? PINK : RAISED, 12);
+        selection(p, x + 12, folder_y, lw - 36, FR - 4, g.pane == 0);
     }
     for (int i = 0; i < g.folders_fit && g.scroll + i < static_cast<int>(g.folders.size()); ++i) {
         const int n = g.scroll + i;
         const auto& f = g.folders[n];
         const float ry = y + 12 + FR * i;
-        const bool on = n == g.sel && g.pane == 0;
-        if (n != g.sel && over(x + 12, ry, lw - 36, FR - 4)) p.rect(x + 12, ry, lw - 36, FR - 4, fade(RAISED, .6f), 12);
+        const bool on = n == g.sel;
+        if (!on && over(x + 12, ry, lw - 36, FR - 4)) p.rect(x + 12, ry, lw - 36, FR - 4, fade(RAISED, .6f));
         const std::string sz = size_text(f.size);
-        p.text(x + 32, ry + 11, p.fit(f.name, 22, SEMI, lw - 100 - p.width(sz, 18, SEMI)), 22, on ? INK : TEXT, SEMI);
-        p.text(x + 32, ry + 40, p.fit(f.launcher_name + DOT + count_text(f.files) + (f.files == 1 ? " file" : " files"), 17, REG, lw - 80), 17, on ? INK : MUTED);
-        p.text(x + lw - 44, ry + 13, sz, 18, on ? INK : MUTED, SEMI, RIGHT);
+        icon(p, x + 32, ry + 24, FOLDER_, on ? ACCENT : MUTED);
+        p.text(x + 72, ry + 11, p.fit(f.name, 21, SEMI, lw - 140 - p.width(sz, 17, SEMI)), 21, TEXT, SEMI);
+        p.text(x + 72, ry + 40, p.fit(f.launcher_name + DOT + count_text(f.files) + (f.files == 1 ? " file" : " files"), 16, REG, lw - 120), 16, MUTED);
+        p.text(x + lw - 44, ry + 14, sz, 17, on ? ACCENT : MUTED, SEMI, RIGHT);
         hit(x + 12, ry, lw - 36, FR - 4, Hit::FOLDER, n);
     }
-    scrollbar(p, x + lw - 14, y + 16, h - 32, g.scroll, g.folders_fit, static_cast<int>(g.folders.size()), Hit::FOLDER_BAR);
+    scrollbar(p, x + lw - 14, y + 24, h - 40, g.scroll, g.folders_fit, static_cast<int>(g.folders.size()), Hit::FOLDER_BAR);
 
-    p.rect(rx, y, rw, h, CARD, 20);
+    card(p, rx, y, rw, h, CYAN);
     if (g.folders.empty()) return;
     const auto& f = g.folders[std::clamp(g.sel, 0, static_cast<int>(g.folders.size()) - 1)];
-    p.text(rx + 28, y + 20, p.fit(f.name, 30, BOLD, rw * .5f), 30, TEXT, BOLD);
-    p.text(rx + rw - 28, y + 30, p.fit("Changed " + ago(now, f.updated) + (f.device.empty() ? "" : " by " + f.device), 18, REG, rw * .45f), 18, MUTED, REG, RIGHT);
-    const float hy = y + 78, ly = hy + 34, c_when = rx + rw - 40, c_dev = c_when - 150, c_size = c_dev - 150;
-    p.text(rx + 28, hy, "Name", 17, MUTED);
-    p.text(c_size, hy, "Size", 17, MUTED, REG, RIGHT);
-    p.text(c_dev, hy, "Machine", 17, MUTED, REG, RIGHT);
-    p.text(c_when, hy, "Changed", 17, MUTED, REG, RIGHT);
+    p.text(rx + 28, y + 18, "//", 28, ACCENT, BOLD);
+    p.text(rx + 62, y + 18, p.fit(f.name, 28, BOLD, rw * .45f), 28, TEXT, BOLD);
+    p.text(rx + rw - 40, y + 28, p.fit("Changed " + ago(now, f.updated) + (f.device.empty() ? "" : " by " + f.device), 17, REG, rw * .45f), 17, MUTED, REG, RIGHT);
+    const float hy = y + 76, ly = hy + 36, c_when = rx + rw - 40, c_dev = c_when - 150, c_size = c_dev - 150;
+    p.text(rx + 28, hy, "Name", 16, MUTED);
+    p.text(c_size, hy, "Size", 16, MUTED, REG, RIGHT);
+    p.text(c_dev, hy, "Machine", 16, MUTED, REG, RIGHT);
+    p.text(c_when, hy, "Changed", 16, MUTED, REG, RIGHT);
     p.rect(rx + 28, ly - 6, rw - 56, 1, LINE);
     g.files_fit = std::max(1, static_cast<int>((y + h - 12 - ly) / RR));
     const bool ready = g.files_loaded && g.loaded_key == f.launcher + "/" + f.id;
@@ -1005,40 +1166,40 @@ void draw_files(const Pen& p, float x, float y, float w, float h, double now, fl
     g.file_scroll = std::clamp(g.file_scroll, 0, std::max(0, static_cast<int>(g.files.size()) - g.files_fit));
     if (g.pane == 1 && g.file_sel >= g.file_scroll && g.file_sel < g.file_scroll + g.files_fit) {
         glide(file_y, ly + RR * (g.file_sel - g.file_scroll), dt);
-        p.rect(rx + 14, file_y, rw - 40, RR - 4, PINK, 10);
+        selection(p, rx + 14, file_y, rw - 40, RR - 4, true);
     } else file_y = -1;
     for (int i = 0; i < g.files_fit && g.file_scroll + i < static_cast<int>(g.files.size()); ++i) {
         const int n = g.file_scroll + i;
         const auto& q = g.files[n];
         const float ry = ly + RR * i;
         const bool on = g.pane == 1 && n == g.file_sel;
-        if (!on && over(rx + 14, ry, rw - 40, RR - 4)) p.rect(rx + 14, ry, rw - 40, RR - 4, fade(RAISED, .6f), 10);
-        const Col sub = on ? INK : MUTED;
+        if (!on && over(rx + 14, ry, rw - 40, RR - 4)) p.rect(rx + 14, ry, rw - 40, RR - 4, fade(RAISED, .6f));
         const float room = c_size - 100 - (rx + 28);
         const auto cut = q.path.find_last_of('/');
         const std::string dir = cut == std::string::npos ? "" : q.path.substr(0, cut);
-        p.text(rx + 28, ry + (dir.empty() ? 15 : 6), p.fit(base_name(q.path), 19, SEMI, room), 19, on ? INK : TEXT, SEMI);
-        if (!dir.empty()) p.text(rx + 28, ry + 30, p.fit(dir, 15, REG, room), 15, sub);
-        p.text(c_size, ry + 15, size_text(q.size), 18, sub, REG, RIGHT);
-        p.text(c_dev, ry + 15, p.fit(q.device, 18, REG, 135), 18, sub, REG, RIGHT);
-        p.text(c_when, ry + 15, ago(now, q.updated), 18, sub, REG, RIGHT);
+        p.text(rx + 28, ry + (dir.empty() ? 15 : 6), p.fit(base_name(q.path), 19, SEMI, room), 19, TEXT, SEMI);
+        if (!dir.empty()) p.text(rx + 28, ry + 30, p.fit(dir, 15, REG, room), 15, MUTED);
+        p.text(c_size, ry + 15, size_text(q.size), 17, on ? ACCENT : MUTED, REG, RIGHT);
+        p.text(c_dev, ry + 15, p.fit(q.device, 17, REG, 135), 17, MUTED, REG, RIGHT);
+        p.text(c_when, ry + 15, ago(now, q.updated), 17, MUTED, REG, RIGHT);
         hit(rx + 14, ry, rw - 40, RR - 4, Hit::FILE, n);
     }
     scrollbar(p, rx + rw - 16, ly, y + h - 16 - ly, g.file_scroll, g.files_fit, static_cast<int>(g.files.size()), Hit::FILE_BAR);
 }
 
 void draw_activity(const Pen& p, float x, float y, float w, float h, double now) {
-    p.rect(x, y, w, h, CARD, 20);
+    card(p, x, y, w, h);
+    const float top = title(p, x, y, w, CLOCK, "ACTIVITY", "Newest first");
     if (g.groups.empty()) { p.text(x + w / 2, y + h / 2, "No changes yet", 20, MUTED, REG, CENTER); return; }
-    constexpr float RR = 70;
-    g.changes_fit = std::max(1, static_cast<int>((h - 40) / RR));
+    constexpr float RR = 66;
+    g.changes_fit = std::max(1, static_cast<int>((y + h - 8 - top) / RR));
     g.change_scroll = std::clamp(g.change_scroll, 0, std::max(0, static_cast<int>(g.groups.size()) - g.changes_fit));
     for (int i = 0; i < g.changes_fit && g.change_scroll + i < static_cast<int>(g.groups.size()); ++i) {
-        const float ry = y + 24 + RR * i;
-        if (i) p.rect(x + 32, ry - 6, w - 80, 1, fade(LINE, .6f));
-        draw_group(p, g.groups[g.change_scroll + i], x + 32, ry + 4, w - 88, now);
+        const float ry = top + RR * i;
+        if (i) p.rect(x + 24, ry - 2, w - 68, 1, fade(LINE, .7f));
+        draw_group(p, g.groups[g.change_scroll + i], x + 28, ry + 9, w - 84, now);
     }
-    scrollbar(p, x + w - 20, y + 20, h - 40, g.change_scroll, g.changes_fit, static_cast<int>(g.groups.size()), Hit::CHANGE_BAR);
+    scrollbar(p, x + w - 20, top, y + h - 16 - top, g.change_scroll, g.changes_fit, static_cast<int>(g.groups.size()), Hit::CHANGE_BAR);
 }
 
 void draw_page(const vise_draw_api_v1* d) {
@@ -1047,46 +1208,57 @@ void draw_page(const vise_draw_api_v1* d) {
     const float dt = std::min(.1f, (t - last) / 1000.f);
     last = t;
     Pen p{d, d->viewport_height / 1080.f};
-    const float W = d->viewport_width / p.k, w = std::min(1720.f, W - 160), x = (W - w) / 2;
+    const float W = d->viewport_width / p.k, w = std::min(1960.f, W - 160), x = (W - w) / 2;
     const float in = ease((t - g.opened) / 220.f);
     const double now = g.server_now + (t - g.got_at) / 1000.0;
     g.unit_w = W;
     g.hits.clear();
 
     p.a = in;
-    draw_sky(p, W, t);
-    p.dy = (1 - in) * 18;
+    draw_background(p, W);
 
-    // header: a setting sun, the name, the tabs, the state
-    draw_sun(p, x + 26, 74, 26, 1);
-    p.text(x + 70, 47, "RelayGrid", 40, TEXT, BOLD);
-    const char* names[] = {"Overview", "Files", "Activity", "Storage"};
-    const float tw = 150, tx = x + w / 2 - tw * 2;
-    static float pill = -1;
-    glide(pill, tw * g.tab, dt);
-    p.rect(tx - 6, 46, tw * 4 + 12, 56, RAISED, 28);
-    p.rect(tx + pill, 52, tw, 44, PINK, 22);
+    // header: the logo, the tabs, the state
+    p.rect(0, 0, W, 84, rgb(0x0b0d10));
+    p.rect(0, 84, W, 1, LINE);
+    logo(p, x + 24, 33, 24);
+    p.text(x + 62, 22, "RELAY", 30, TEXT, BOLD);
+    p.text(x + 66 + p.width("RELAY", 30, BOLD), 22, "GRID", 30, ACCENT, BOLD);
+    const std::pair<const char*, Icon> tabs[] = {{"Overview", LAYERS}, {"Files", FOLDER_}, {"Activity", CLOCK}, {"Storage", DISK}};
+    const float tw = 170, tx = x + 280;
+    static float bar = -1;
+    glide(bar, tw * g.tab, dt);
+    p.gradient(tx + bar, 0, tw, 84, fade(ACCENT, 0), fade(ACCENT, .12f));
+    p.rect(tx + bar + 12, 80, tw - 24, 4, ACCENT);
     for (int i = 0; i < 4; ++i) {
-        p.text(tx + tw * (i + .5f), 61, names[i], 21, i == g.tab ? INK : over(tx + tw * i, 46, tw, 56) ? TEXT : MUTED, SEMI, CENTER);
-        hit(tx + tw * i, 46, tw, 56, Hit::TAB, i);
+        const Col c = i == g.tab ? ACCENT : over(tx + tw * i, 0, tw, 84) ? TEXT : MUTED;
+        const float room = 34 + p.width(tabs[i].first, 20, SEMI), at = tx + tw * i + (tw - room) / 2;
+        icon(p, at, 30, tabs[i].second, c);
+        p.text(at + 34, 29, tabs[i].first, 20, c, SEMI);
+        hit(tx + tw * i, 0, tw, 84, Hit::TAB, i);
     }
     const bool up = g.have && g.error.empty();
-    const std::string state = up ? "Online" : !g.error.empty() ? "Offline" : "Connecting\xE2\x80\xA6";
-    const Col sc = up ? GOOD : !g.error.empty() ? BAD : WARN;
-    p.text(x + w - 70, 60, state, 21, TEXT, SEMI, RIGHT);
-    p.rect(x + w - 70 - p.width(state, 21, SEMI) - 24, 69, 12, 12, sc, 6);
-    const bool hot = over(x + w - 48, 50, 48, 48);
-    p.rect(x + w - 48, 50, 48, 48, hot ? PINK : RAISED, 24);
-    p.text(x + w - 24, 58, "\xC3\x97", 28, hot ? INK : TEXT, SEMI, CENTER);
-    hit(x + w - 48, 50, 48, 48, Hit::CLOSE);
+    const std::string state = up ? "Connected" : !g.error.empty() ? "Offline" : "Connecting\xE2\x80\xA6";
+    const Col sc = up ? ACCENT : !g.error.empty() ? BAD : WARN;
+    p.text(x + w - 70, 30, state, 19, sc, SEMI, RIGHT);
+    const float sx = x + w - 70 - p.width(state, 19, SEMI) - 18;
+    circle(p, sx, 42, 9, fade(sc, .15f + .1f * std::sin((t % 2000) / 2000.f * 6.2832f)));
+    circle(p, sx, 42, 5, sc);
+    const bool hot = over(x + w - 48, 18, 48, 48);
+    p.rect(x + w - 48, 18, 48, 48, hot ? ACCENT : LINE, 3);
+    p.rect(x + w - 47, 19, 46, 46, hot ? ACCENT : CARD1, 3);
+    p.line(x + w - 32, 34, x + w - 16, 50, hot ? INK : TEXT, 2.5f);
+    p.line(x + w - 16, 34, x + w - 32, 50, hot ? INK : TEXT, 2.5f);
+    hit(x + w - 48, 18, 48, 48, Hit::CLOSE);
+    p.dy = (1 - in) * 18;
 
-    float y = 136;
+    float y = 108;
     if (!g.error.empty()) {
-        p.rect(x, y, w, 52, fade(BAD, .16f), 12);
-        p.text(x + 22, y + 14, p.fit(g.error + (g.have ? " Showing what it last sent." : ""), 20, SEMI, w - 44), 20, BAD, SEMI);
-        y += 68;
+        p.rect(x, y, w, 50, fade(BAD, .14f));
+        p.rect(x, y, 4, 50, BAD);
+        p.text(x + 22, y + 13, p.fit(g.error + (g.have ? " Showing what it last sent." : ""), 19, SEMI, w - 44), 19, BAD, SEMI);
+        y += 64;
     }
-    const float h = 996 - y;
+    const float h = 1008 - y;
     Pen body = p;
     const float swap = ease((t - g.tab_at) / 160.f);
     body.a *= swap;
@@ -1104,11 +1276,12 @@ void draw_page(const vise_draw_api_v1* d) {
     // footer
     float fx = x;
     const auto hint = [&](const char* key, const char* what) {
-        const float kw = p.width(key, 17, SEMI) + 20;
-        p.rect(fx, 1016, kw, 30, RAISED, 8);
-        p.text(fx + 10, 1020, key, 17, TEXT, SEMI);
-        p.text(fx + kw + 10, 1020, what, 17, MUTED);
-        fx += kw + 10 + p.width(what, 17, REG) + 32;
+        const float kw = p.width(key, 16, SEMI) + 20;
+        p.rect(fx, 1026, kw, 30, LINE, 3);
+        p.rect(fx + 1, 1027, kw - 2, 28, CARD1, 3);
+        p.text(fx + 10, 1031, key, 16, TEXT, SEMI);
+        p.text(fx + kw + 10, 1031, what, 16, MUTED);
+        fx += kw + 10 + p.width(what, 16, REG) + 32;
     };
     if (g.pad) {
         hint("LB / RB", "Switch tab");
@@ -1125,7 +1298,7 @@ void draw_page(const vise_draw_api_v1* d) {
     if (g.mouse_on && !g.os_cursor) { // the game hides the Windows pointer, so show where it is
         p.dy = 0;
         p.rect(g.mx - 9, g.my - 9, 18, 18, INK, 9);
-        p.rect(g.mx - 6, g.my - 6, 12, 12, PINK, 6);
+        p.rect(g.mx - 6, g.my - 6, 12, 12, ACCENT, 6);
     }
 }
 
@@ -1140,8 +1313,10 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* d) {
 
 // ---------------------------------------------------------------- the game's pause menu
 // VISE 0.9.5 adds the row, but forgets which row has focus after a mouse click or a submenu, and then lets the
-// press run the action of the stock row it was copied from. So the row is watched here as well: focus_detour
-// knows it by its label, and match_detour takes the press. Offsets are the ones VISE verified for build 1.0.2.1.
+// press run the action of the stock row it was copied from (Settings opens). So at the moment of a press the live
+// list is read here: the game marks the row that has focus, however it got it, and ours is known by its label.
+// focus_detour keeps track as well, for when the list can't be read. match_detour takes the press, or launch_detour
+// the action if the press came another way. Offsets are the ones VISE verified for build 1.0.2.1.
 constexpr char ROW_LABEL[] = "RelayGrid";
 constexpr uint64_t FOCUS_FN = 0x591190, LAUNCH_FN = 0x40320C0, MATCH_FN = 0x22BF150, IS_PANEL_FN = 0x593240, TEXT_FN = 0x37580D0;
 constexpr uint8_t FOCUS_BYTES[] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0x02, 0x48, 0x8D, 0x5C, 0x24, 0x34};
@@ -1149,6 +1324,8 @@ constexpr uint8_t LAUNCH_BYTES[] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0x
 constexpr uint8_t MATCH_BYTES[] = {0x48, 0x89, 0xD0, 0x89, 0xCA, 0x4C, 0x89, 0xC1, 0x45, 0x31, 0xC9, 0x49, 0x89, 0xC0};
 constexpr uint64_t VT_FOCUS_GAINED = 0x6317300, VT_FOCUS_LOST = 0x6317340, VT_ACCEPT = 0x6318160, VT_ROW = 0x6310470,
                    VT_ICON = 0x619DBA0, VT_TEXT = 0x61A2C90, VT_TEXT2 = 0x61A38E0;
+constexpr uint64_t FIND_ROOT_FN = 0x19DA0, ROOT_FN = 0x169DA90, VT_LIST = 0x631AD00, VT_FOCUSABLE = 0x61B9AE0; // the live list
+constexpr uint32_t ROOT_NAME = 0xEC2120BE, LIST_NAME = 0x2482E34C, SETTINGS_ACTION = 0x72417E17;
 constexpr uint64_t ICON_SET = 0xF12C8D5E71C5119Bull;
 constexpr uint32_t VISE_TEXT_FIRST = 0x4C415251, VISE_TEXT_COUNT = 256; // hashes VISE gives its own words
 constexpr uint32_t FAILED = 0xFF6220A6;                                // joaat("FAILED"), a refused launch
@@ -1182,6 +1359,62 @@ void look(const void* n, int depth, RowLook& r) {
     const auto kids = at<const void* const*>(n, 0x170);
     if (!kids || count > 64) return;
     for (uint32_t i = 0; i < count; ++i) look(kids[i], depth + 1, r);
+}
+
+// The list as it is on the screen now.
+struct Live { int rows = 0, ours = -1, focused = -1, marks = 0, vise_rows = 0; uint32_t label = 0; const char* problem = nullptr; };
+const void* find(const void* n, int depth, bool list) { // the pause list, or the text in a row
+    if (!n || depth > 16) return nullptr;
+    if (list ? is(n, VT_LIST) && at<uint32_t>(n, 0x134) == LIST_NAME : is(n, VT_TEXT) || is(n, VT_TEXT2)) return n;
+    const void* panel = reinterpret_cast<void* (*)(const void*)>(g_base + IS_PANEL_FN)(n);
+    if (!panel) return nullptr;
+    const uint32_t count = at<uint32_t>(panel, 0x16C);
+    const auto kids = at<const void* const*>(panel, 0x170);
+    if (!kids || count > 256) return nullptr;
+    for (uint32_t i = 0; i < count; ++i)
+        if (const void* f = find(kids[i], depth + 1, list)) return f;
+    return nullptr;
+}
+bool has_focus(const void* row) {
+    const void* parts = at<const void*>(row, 0x78);
+    if (!parts) return false;
+    const auto list = at<const void* const*>(parts, 0);
+    const uint16_t count = at<uint16_t>(parts, 8);
+    for (int i = 0; list && i < count && i < 16; ++i)
+        if (is(list[i], VT_FOCUSABLE)) return at<uint8_t>(list[i], 0x40) != 0;
+    return false;
+}
+void read_live(Live& l) {
+    uint32_t id = 0;
+    reinterpret_cast<void (*)(uint32_t, uint32_t*)>(g_base + FIND_ROOT_FN)(ROOT_NAME, &id);
+    const void* root = id ? reinterpret_cast<void* (*)(uint32_t)>(g_base + ROOT_FN)(id) : nullptr;
+    const void* list = root ? find(root, 0, true) : nullptr;
+    const void* panel = list ? reinterpret_cast<void* (*)(const void*)>(g_base + IS_PANEL_FN)(list) : nullptr;
+    if (!panel) { l.problem = !root ? "no pause menu" : "no pause list"; return; }
+    const uint32_t count = at<uint32_t>(panel, 0x16C);
+    const auto kids = at<const void* const*>(panel, 0x170);
+    if (!kids || count > 64) { l.problem = "odd pause list"; return; }
+    int last = -1;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!is(kids[i], VT_ROW)) continue;
+        ++l.rows;
+        if (has_focus(kids[i])) { ++l.marks; l.focused = static_cast<int>(i); }
+        const void* t = find(kids[i], 0, false);
+        const uint32_t h = t ? at<uint32_t>(t, 0x198) : 0;
+        if (h - VISE_TEXT_FIRST >= VISE_TEXT_COUNT) continue;
+        ++l.vise_rows;
+        last = static_cast<int>(i);
+        l.label = h;
+        if (our_label(h)) l.ours = last;
+    }
+    if (l.ours < 0 && l.vise_rows == 1) l.ours = last; // its words can't be read, but no other row is VISE's
+    if (l.ours < 0) l.problem = "our row is not in the list";
+    else if (l.marks != 1) l.problem = l.marks ? "several rows have focus" : "no row has focus";
+}
+Live live_guarded() {
+    Live l;
+    __try { read_live(l); } __except (EXCEPTION_EXECUTE_HANDLER) { l.problem = "the list can't be read"; }
+    return l;
 }
 
 // The widget's memory is the game's: a wrong guess must not take the game down with it.
@@ -1220,6 +1453,19 @@ void focus_detour(void* widget, void* message) {
     focus_original(widget, message);
 }
 
+// Whether the row that has focus is ours. The list on the screen decides; what the focus messages said is second best.
+bool on_our_row(const char* when) {
+    const Live l = live_guarded();
+    const bool noted = g_row_widget.load() != nullptr, yes = l.problem ? noted : l.ours == l.focused;
+    if (l.rows) { // only while the pause list exists
+        char b[200];
+        std::snprintf(b, sizeof b, "%s: rows=%d ours=%d focus=%d marks=%d vise=%d label=%08X noted=%d%s%s -> %s", when, l.rows, l.ours, l.focused, l.marks,
+                      l.vise_rows, l.label, noted, l.problem ? ", " : "", l.problem ? l.problem : "", yes ? "ours" : "not ours");
+        log_few(b);
+    }
+    return yes;
+}
+
 void open_page(const char* how) {
     const ULONGLONG t = GetTickCount64();
     g_ticks_stop_in_menu = t - g_last_tick.load() > 200;
@@ -1251,17 +1497,17 @@ void accept_on_page() {
 
 void launch_detour(void* op) {
     const bool page = g_page.load();
-    if (!page && !g_row_widget.load()) return launch_original(op);
+    if (!page && (at<uint32_t>(op, 0x20) != SETTINGS_ACTION || !on_our_row("launch"))) return launch_original(op); // ours is a copy of Settings
     *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(op) + 0x18) = FAILED;
     if (!page) open_page("page opened (from the launch of the copied row)");
 }
 
 int match_detour(uint32_t count, void* bindings, void* event) {
     const bool page = g_page.load();
-    if (!page && !g_row_widget.load()) return match_original(count, bindings, event);
     const bool accept = is_accept(event);
+    if (!page && !accept) return match_original(count, bindings, event);
     if (page) { if (accept) accept_on_page(); return 1; } // handled: the menu behind the page must not move
-    if (!accept) return match_original(count, bindings, event);
+    if (!on_our_row("press")) return match_original(count, bindings, event);
     open_page("page opened (press taken from the menu)");
     return 1;
 }
@@ -1299,7 +1545,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     try {
         const vise::Host api(host);
         if (const auto st = api.check(); st != VISE_OK) return st;
-        if (const auto st = vise::fill_info(info, "relaygrid-pause", "3.0.0", "RelayGrid"); st != VISE_OK) return st;
+        if (const auto st = vise::fill_info(info, "relaygrid-pause", "3.2.0", "RelayGrid"); st != VISE_OK) return st;
         if (!api.has_capability("hooks") || !api.has_capability("pause_menu") || !api.has_capability("overlay_draw")) return VISE_ERR_NOT_SUPPORTED;
         g.host = api;
         g.stop = false;

@@ -111,6 +111,7 @@ and open it. Fill in the server address, the token and your folders. It then run
 
 ```sh
 curl -O https://raw.githubusercontent.com/BallisticOK/RelayGrid/main/clients/python/relaygrid.py
+curl -O https://raw.githubusercontent.com/BallisticOK/RelayGrid/main/clients/python/dashboard.py
 python3 relaygrid.py setup --servers http://SERVER-ADDRESS:8790 --token YOUR-TOKEN --space documents=~/Documents/Shared
 python3 relaygrid.py run
 ```

@@ -22,6 +22,12 @@ Environment variables. Only the token is required.
 | `RELAYGRID_PEERS` | none | The **other** servers: `Nova=http://a:8790\|http://b:8790,Luna=http://c:8790`. `\|` separates several addresses of one server. |
 | `RELAYGRID_PRIMARY` | none | Set on a new extra server: start as a copy. Only matters the very first time; after that the role is remembered in the data folder. |
 | `RELAYGRID_TAKEOVER` | `60` | Seconds without the server in charge before a copy may take over. |
+| `RELAYGRID_MAIN` | off | `1` on the server that should be in charge whenever it can. After an outage it fetches everything it missed, compares its files, and takes charge again by itself. Set it on one server only. |
+| `RELAYGRID_RETURN_AFTER` | `20` | Seconds the main server has to be in sync before it takes charge again. Doubles with every return within an hour, up to 15 minutes. |
+| `RELAYGRID_SLEEP_AFTER` | `600` | Seconds without any change until the whole grid [sleeps](servers.md#sleep). At most 120 when no machine is on. `0`: never. |
+| `RELAYGRID_UPDATE` | | `github`: the server [installs new releases by itself](servers.md#updating). Or the https address of a folder with `server.json`, `app.py` and `dashboard.html`. |
+| `RELAYGRID_UPDATE_EVERY` | `21600` | Seconds between two looks for a new release. |
+| `RELAYGRID_GREET_EVERY` | `15` | Seconds between two rounds of news among the servers. One that is silent for three rounds is shown as offline. |
 
 The old `GTA6SYNC_...` names from before version 3.0 still work.
 
@@ -68,9 +74,11 @@ Set `RELAYGRID_HOME` to use another folder, for example to run two separate set-
 |---|---|
 | `device` | This machine's name. Must be different on every machine. |
 | `servers` | All known server addresses, also several for one server (home network, VPN). The client finds the one in charge. More are added by themselves when servers announce them. |
+| `dashboard` | Port of the machine's own dashboard, `8791` when left out; `0` turns it off. If the port is taken, one of the next nine is used. |
 | `token` | The shared secret. |
 | `spaces` | Name → folder. Names use `a-z`, `0-9` and `-`, at most 41 characters. Paths may contain `%VARIABLES%` (Windows) or `~` and `$VARIABLES` (Linux, macOS). |
 | `apps` | Optional: [watched programs](#watched-programs). |
+| `update` | Optional: path of a `RelayGrid.exe` (Windows app) or `relaygrid.py` (Python client). When that one is newer, the client replaces itself with it. See [updates](clients.md#updates). |
 
 Next to `config.json`:
 
@@ -109,7 +117,10 @@ Some programs, games above all, read files at the start and write them at the en
 can break something or be undone. For each entry in `apps`:
 
 - While one of `processes` is running, incoming changes to its `spaces` **wait until it closes**. Without `spaces`, all of them wait.
-- Changes the program itself makes are **still sent at once**.
+- Changes the program itself makes are **still sent at once**, unless the entry has `"pause": true`.
+- With `"pause": true`, **nothing** in its `spaces` is read, sent or fetched while it runs. Everything is compared and sent when it
+  closes. Use it for games: no disk or network use while playing. Until then, new saves are only on that machine, and only the
+  last version of each file gets into the history. "Sync now" in the tray menu still syncs at once.
 - The other machines see "in use" on the dashboard, and `--lock` tells scripts about it.
 
 Use process names without `.exe`. There is one "in use" mark for the whole grid, not one per program.

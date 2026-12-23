@@ -1,4 +1,5 @@
 {
+  "update": "<TEQUILA>\\RelayGrid\\RelayGrid.exe",
   "spaces": {
     "tequila-data": {
       "path": "%APPDATA%\\app.tequila.launcher",
@@ -28,6 +29,7 @@
   "apps": [
     {
       "name": "GTA VI",
+      "pause": true,
       "processes": [
         "tequila",
         "game_scarlett_master"

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 3.5.0 (2026-12-23)
+
+- **The servers update themselves:** with `RELAYGRID_UPDATE=github` they install new releases, one after the other, and go back if one fails.
+- **Sleep:** when every server has everything and nothing changes for 10 minutes (`RELAYGRID_SLEEP_AFTER`), servers and apps stop all their regular work and traffic. The next change wakes them at once.
+- **The apps update themselves:** `update` in the settings names a synced copy of the app; a newer one is tried, installed and, on Windows, taken back if it fails. On in the GTA VI profile.
+- **Main server:** with `RELAYGRID_MAIN=1` a server that was away fetches what it missed and takes charge again by itself.
+- **Every server shows everything:** copies now show all servers and machines, who is using what, and a log of servers going away and coming back.
+- **Dashboard on each machine:** the sync app serves the dashboard on `127.0.0.1:8791`, from that machine's point of view. It works with any or all servers down.
+- **Reconnecting:** the apps try again after 2 seconds instead of 15, and at once when a server is back.
+- **GTA VI pause menu:** the RelayGrid button reads which row the game has selected, so a mouse click no longer opens Settings.
+- **Pause while a program runs:** `"pause": true` for a watched program stops all syncing of its folders until it closes. On in the GTA VI profile.
+- **Windows:** the tray app runs at a lower priority, and no longer asks the server again and again while a change is being fetched.
+- **GTA VI launcher:** a full-screen loading screen that stays until the game shows its first frame.
+- **GTA VI launcher:** settings changed in Tequila's own launcher are used at the next start, instead of a copy made once.
+- **GTA VI pause menu page:** the look of the dashboard, with every server and its load, memory and disk.
 - **Fixed:** the server could take half a minute to start on a Mac.
 
 ## 3.0.0 (2026-12-23)

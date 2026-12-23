@@ -5,6 +5,7 @@
   relaygrid.py run                 keep syncing (stop with Ctrl+C; see docs/clients.md for systemd)
   relaygrid.py sync                one full sync, then exit (0 ok, 2 no server, 1 error)
   relaygrid.py lock acquire|force|release [--app NAME]   (0 ok, 3 held by another machine, 2 no server)
+  relaygrid.py dashboard           the link to this machine's own dashboard, while `run` is running
   relaygrid.py status              what the server knows
 
 Settings: ~/.config/relaygrid/config.json, the same format as the Windows app (docs/configuration.md).
@@ -13,7 +14,7 @@ It follows the same rules as clients/windows/RelayGrid.cs; docs/protocol.md expl
 import argparse, hashlib, http.client, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 
-VERSION = "3.0.0"
+VERSION = "3.4.0"
 HOME = os.environ.get("RELAYGRID_HOME") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "relaygrid")
 CONFIG = os.path.join(HOME, "config.json")
 COMMON = ["*.lock", "*.tmp", "~relaygrid-*", "~gta6sync-*", "desktop.ini", "Thumbs.db", ".DS_Store"]
@@ -69,7 +70,7 @@ class Api:
     """Talks to whichever server is in charge."""
 
     def __init__(self, cfg):
-        self.cfg, self.base, self.name = cfg, None, "the sync server"
+        self.cfg, self.base, self.name, self.line = cfg, None, "the sync server", None
         self.term_file = os.path.join(HOME, "state", "term.txt")
         try:
             self.term = int(open(self.term_file).read())
@@ -152,6 +153,45 @@ class Api:
                 self.base = None
                 raise ServerDown(str(e))
 
+    def wait(self, rev, asleep):
+        """Waits until something changes. While the grid sleeps this is one silent connection, for hours."""
+        if not self.base:
+            self.pick()
+        u = urllib.parse.urlsplit(self.base)
+        c = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(u.hostname, u.port, timeout=10)
+        try:
+            c.connect()
+            self.line = s = c.sock
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)  # shows whether the other end is still there
+            for o, v in (("TCP_KEEPIDLE", 600), ("TCP_KEEPALIVE", 600), ("TCP_KEEPINTVL", 30), ("TCP_KEEPCNT", 4)):
+                if hasattr(socket, o):
+                    try:
+                        s.setsockopt(socket.IPPROTO_TCP, getattr(socket, o), v)
+                    except OSError:
+                        pass
+            s.settimeout(21660 if asleep else 40)
+            q = urllib.parse.urlencode({"since": rev, "asleep": int(asleep), "device": self.cfg["device"], "timeout": 21600 if asleep else 25})
+            c.request("GET", u.path.rstrip("/") + "/api/v1/wait?" + q, headers={"Authorization": "Bearer " + self.cfg["token"], "X-Sync-Term": str(self.term)})
+            r = c.getresponse()
+            if r.status != 200:
+                raise OSError(f"{self.name} answered {r.status}")
+            return json.load(r)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            self.base = None
+            raise ServerDown(str(e))
+        finally:
+            self.line = None
+            c.close()
+
+    def end_wait(self):
+        """The other end may be gone without a word, for example after this machine slept."""
+        s = self.line
+        if s:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def manifest(self, space, seen):
         """(files, where in the history this is, whether the server took over without changes this machine saw)."""
         st, d = self.json("GET", f"/api/v1/spaces/{space}/manifest?since=0", timeout=60)
@@ -217,6 +257,9 @@ class Api:
 class Sync:
     def __init__(self, cfg):
         self.cfg, self.api, self.rev, self.status = cfg, Api(cfg), 0, "starting"
+        self.refused = None
+        self.asleep, self.poller = False, Api(cfg)  # asleep: the whole grid is in sync and quiet, say nothing until something changes
+        self.all_paused, self.offline, self.back = False, True, threading.Event()
         self.rules = {s: [rule(p) for p in COMMON + v.get("ignore", []) if p.strip()] for s, v in cfg["spaces"].items()}
 
     def ignored(self, space, rel):
@@ -386,9 +429,15 @@ class Sync:
         self.rev = rev
         return changes, pending
 
-    def run_pass(self):
+    def paused(self, apps):
+        """The spaces of running programs with "pause". Nothing in them is synced until those close."""
+        return {s for s in self.cfg["spaces"] for a in apps if a.get("pause") is True and (not a.get("spaces") or s in a["spaces"])}
+
+    def run_pass(self, skip=()):
         apps, total, waiting = self.running(), 0, False
         for space in self.cfg["spaces"]:
+            if space in skip:
+                continue
             busy = any(not a.get("spaces") or space in a["spaces"] for a in apps)
             n, w = self.sync_space(space, busy)
             total, waiting = total + n, waiting or w
@@ -416,55 +465,120 @@ class Sync:
                 time.sleep(3.5)
         self.heartbeat("synced (one-off)")
 
-    def fingerprint(self):
+    def fingerprint(self, skip=()):
         """Changes when a local file does. Cheap enough for every few seconds."""
-        return hash(tuple(sorted((s, p, x[1], x[2]) for s in self.cfg["spaces"] for p, x in self.scan(s, self.root(s)).items())))
+        return hash(tuple(sorted((s, p, x[1], x[2]) for s in self.cfg["spaces"] if s not in skip for p, x in self.scan(s, self.root(s)).items())))
 
     def poll(self, wake):  # the server answers as soon as something changes there
-        api = Api(self.cfg)
         while True:
+            if self.all_paused:
+                self.asleep = False
+                time.sleep(2)
+                continue
             try:
-                st, d = api.json("GET", f"/api/v1/wait?since={self.rev}&timeout=25", timeout=40)
-                if st == 200 and d["rev"] > self.rev:
+                d = self.poller.wait(self.rev, self.asleep)
+                more = d["rev"] > self.rev
+                self.asleep = not more and d.get("sleep") is True
+                if more:
                     wake.set()
                     time.sleep(1)
             except Exception:
-                time.sleep(15)
+                if self.asleep:
+                    self.asleep = False
+                    wake.set()
+                time.sleep(3)
+                while self.offline:  # run() looks for the server
+                    time.sleep(.5)
+
+    def update(self):
+        """Puts a newer relaygrid.py ("update" in config.json) in the place of this one and starts it."""
+        src, me = os.path.expanduser(os.path.expandvars(self.cfg.get("update") or "")), os.path.abspath(__file__)
+        if not src.endswith(".py") or not os.path.isfile(src) or os.path.abspath(src) == me:
+            return
+        with open(src, encoding="utf-8") as f:
+            m = re.search(r'^VERSION = "(\d+)\.(\d+)\.(\d+)"', f.read(), re.M)
+        if not m or tuple(map(int, m.groups())) <= tuple(map(int, VERSION.split("."))) or m[0] == self.refused:
+            return
+        self.refused, folder = m[0], os.path.dirname(src)  # one try for each version
+        r = subprocess.run([sys.executable, "-B", src, "check"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        if r.returncode:
+            return log("the new version can't start here, so this one stays: " + (r.stderr.strip().splitlines() or ["?"])[-1])
+        for name in ("dashboard.py", "relaygrid.py"):
+            if os.path.isfile(os.path.join(folder, name)):
+                here = os.path.join(os.path.dirname(me), name)
+                if os.path.isfile(here):
+                    shutil.copy2(here, here + ".old")
+                shutil.copy2(os.path.join(folder, name), here + ".new")
+                os.replace(here + ".new", here)
+        log(f"updating from {VERSION} to {'.'.join(m.groups())}")
+        if os.name == "nt":  # there, exec would leave the console without its program
+            sys.exit(subprocess.run([sys.executable, *sys.argv]).returncode)
+        os.execv(sys.executable, [sys.executable, *sys.argv])
 
     def run(self, every=3):
-        wake, last, was, beat, full, down = threading.Event(), None, None, 0, 0, None
+        wake, last, was, beat, full, down, skip, tries, looked = threading.Event(), None, None, 0, 0, None, set(), 0, 0
         log(f"RelayGrid {VERSION} started as {self.cfg['device']!r}")
+        try:
+            import dashboard  # the file beside this one; syncing works without it
+            dashboard.start(self, HOME, VERSION, log)
+        except Exception as e:
+            log(f"no dashboard on this machine: {e}")
         threading.Thread(target=self.poll, args=(wake,), daemon=True).start()
+        rested, slept = time.time(), False
         while True:
             try:
+                if time.time() - rested > 30:  # this machine itself was asleep
+                    self.asleep = False
+                    self.poller.end_wait()
+                    last = None
+                sleeps = self.asleep
+                if sleeps != slept:
+                    log("everything is in sync and quiet; sleeping until something changes" if sleeps else "awake again")
+                    beat, slept = beat if sleeps else 0, sleeps
                 apps = self.running()
                 app = apps[0]["name"] if apps else None
                 if app:
                     st, who = self.lock("acquire", app)
                     if st == 423 and was != app:
                         log(f"warning: {who} is using it too")
-                now = self.fingerprint()
-                if now != last or wake.is_set() or app != was or time.time() - full > 300:
+                before, skip = skip, self.paused(apps)
+                self.all_paused = bool(skip) and len(skip) == len(self.cfg["spaces"])
+                if skip and not before:
+                    log(f"{app} started here; syncing is paused until it closes")
+                now = self.fingerprint(skip)
+                if self.all_paused:
                     wake.clear()
-                    n, waiting = self.run_pass()
-                    last, full = None if waiting and not app else self.fingerprint(), time.time()
+                elif now != last or wake.is_set() or app != was or time.time() - full > (3600 if sleeps else 300):
+                    wake.clear()
+                    n, waiting = self.run_pass(skip)
+                    last, full = None if waiting and not app else self.fingerprint(skip), time.time()
                     if was and not app:
                         self.lock("release")
                     if n:
                         beat = 0
-                if time.time() - beat > 60:
-                    self.heartbeat(("in use; " if app else "") + self.status)
+                if not beat if sleeps else time.time() - beat > 60:
+                    self.heartbeat(f"in use; syncs when {app} closes" if skip else ("in use; " if app else "") + self.status)
                     beat = time.time()
-                was, down = app, None
+                was, down, self.offline, tries = app, None, False, 0
+                if not app and last is not None and time.time() - looked > 30:
+                    looked = time.time()
+                    self.update()
             except ServerDown as e:
                 if str(e) != down:
                     log(f"offline: {e} (will keep trying)")
-                down, last = str(e), None
-                time.sleep(12)
+                down, last, beat, self.offline = str(e), None, 0, True
+                if self.asleep:
+                    self.asleep = False
+                    self.poller.end_wait()  # that one waits for a server that is gone
+                if self.back.wait(min(2 << min(tries, 3), 15)):  # no longer than until a server in charge is seen
+                    time.sleep(.2)
+                self.back.clear()
+                tries += 1
             except (OSError, RuntimeError, ValueError) as e:
                 log(f"sync error: {e}")
                 last = None
                 time.sleep(7)
+            rested = time.time()
             wake.wait(every)
 
 
@@ -479,6 +593,8 @@ def main():
     s.add_argument("--servers"); s.add_argument("--token"); s.add_argument("--device")
     s.add_argument("--space", action="append", default=[], metavar="ID=PATH")
     sub.add_parser("run", help="keep syncing"); sub.add_parser("sync", help="sync once"); sub.add_parser("status", help="show the server's view")
+    sub.add_parser("check", help="whether this version can run here")
+    sub.add_parser("dashboard", help="print the link to this machine's own dashboard")
     k = sub.add_parser("lock", help="tell the other machines that a program is in use here")
     k.add_argument("action", choices=["acquire", "force", "release"]); k.add_argument("--app")
     a = p.parse_args()
@@ -498,6 +614,18 @@ def main():
         return 0
     if not os.path.exists(CONFIG):
         raise SystemExit("not set up yet: run  relaygrid.py setup --help")
+    if a.cmd == "check":
+        import dashboard  # noqa: F401
+        load_config()
+        return 0
+    if a.cmd == "dashboard":
+        import dashboard
+        try:
+            with open(os.path.join(HOME, "state", "dashboard-port.txt")) as f:
+                print(f"http://127.0.0.1:{int(f.read())}/?key={dashboard.key_of(load_config())}")
+            return 0
+        except (OSError, ValueError):
+            raise SystemExit("it is not running: start  relaygrid.py run  first")
     sync = Sync(load_config())
     try:
         if a.cmd == "run":

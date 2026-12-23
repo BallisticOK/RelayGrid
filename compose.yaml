@@ -8,6 +8,7 @@ services:
     env_file: .env                      # RELAYGRID_TOKEN=...
     environment:
       - RELAYGRID_NAME=Atlas            # shown on the dashboard
+      # - RELAYGRID_UPDATE=github       # installs new releases by itself
     ports:
       - 8790:8790
     volumes:

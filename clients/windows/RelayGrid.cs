@@ -11,7 +11,7 @@
 // the newer one wins and the other is kept in %LOCALAPPDATA%\RelayGrid\conflicts. The server also keeps
 // older versions. With several servers one is in charge; when it goes away a copy takes over and this
 // app moves to it. While a watched program runs on this machine, incoming changes to its folders wait
-// until it quits. Settings: docs/configuration.md. Build: build.cmd.
+// until it quits (LocalDashboard.cs: the dashboard on this PC), and with "pause" nothing at all is synced until then. Settings: docs/configuration.md. Build: build.cmd.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -28,11 +28,11 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("RelayGrid")]
-[assembly: AssemblyVersion("3.0.0.0")]
-[assembly: AssemblyFileVersion("3.0.0.0")]
+[assembly: AssemblyVersion("3.4.0.0")]
+[assembly: AssemblyFileVersion("3.4.0.0")]
 
 class Program {
-    public const string Version = "3.0.0";
+    public const string Version = "3.4.0";
     public static string Home = Environment.GetEnvironmentVariable("RELAYGRID_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RelayGrid");
 
     // Two set-ups with different homes can run side by side.
@@ -44,9 +44,11 @@ class Program {
     static int Main(string[] args) {
         try {
             Directory.CreateDirectory(Home);
-            ServicePointManager.DefaultConnectionLimit = 8;
+            ServicePointManager.DefaultConnectionLimit = 16;
             string mode = args.Length > 0 ? args[0] : "--agent";
             if (mode == "--install") return Installer.Install(args);
+            if (mode == "--check") return Config.Load() != null ? 0 : 1;  // can this version run here?
+            if (mode == "--guard") return Updater.Guard(int.Parse(args[1]));
             if (mode == "--uninstall") return Installer.Uninstall();
             Config cfg = Config.Load();
             if (cfg == null && args.Length == 0) return Setup.Run();
@@ -84,12 +86,19 @@ static class Log {
 }
 
 class Space { public string path; public List<string> ignore = new List<string>(); }
-class App { public string name; public List<string> processes = new List<string>(), spaces = new List<string>(); }  // no spaces = all of them
+class App {
+    public string name; public List<string> processes = new List<string>(), spaces = new List<string>();  // no spaces = all of them
+    public bool? pause;  // true: sync nothing in its spaces while it runs; null: not set
+    public bool Uses(string space) { return spaces.Count == 0 || spaces.Contains(space); }
+}
 
 class Config {
     public string device;
     public List<string> servers = new List<string>();
     public string token;
+    public string update;  // a RelayGrid.exe that is kept up to date, see Updater.cs
+    public const int DashboardPort = 8791;
+    public int dashboard = DashboardPort;  // where this PC's own dashboard is; 0: off
     public Dictionary<string, Space> spaces = new Dictionary<string, Space>();
     public List<App> apps = new List<App>();
 
@@ -103,6 +112,7 @@ class Config {
         c.device = (string)d["device"];
         c.token = (string)d["token"];
         foreach (object s in (System.Collections.ArrayList)d["servers"]) c.servers.Add(((string)s).TrimEnd('/'));
+        object port; if (d.TryGetValue("dashboard", out port)) c.dashboard = port is int ? (int)port : false.Equals(port) ? 0 : DashboardPort;
         c.AddProfile(d);
         return c;
     }
@@ -117,6 +127,7 @@ class Config {
     // no ignore rules yet gets the profile's. `vars` fills in <NAME> in paths.
     public void AddProfile(Dictionary<string, object> d, Func<string, string> vars = null) {
         object v;
+        if (d.TryGetValue("update", out v) && v is string) update = vars == null ? (string)v : Regex.Replace((string)v, "<([A-Z]+)>", m => vars(m.Groups[1].Value));
         if (d.TryGetValue("spaces", out v)) foreach (var kv in (Dictionary<string, object>)v) {
             if (!Regex.IsMatch(kv.Key, "^[a-z0-9][a-z0-9-]{0,40}$")) throw new Exception("space id '" + kv.Key + "' may only have a-z, 0-9 and -");
             var o = kv.Value as Dictionary<string, object>;
@@ -129,18 +140,22 @@ class Config {
         }
         if (d.TryGetValue("apps", out v)) foreach (Dictionary<string, object> a in (System.Collections.ArrayList)v) {
             var app = new App { name = (string)a["name"], processes = Strings(a, "processes"), spaces = Strings(a, "spaces") };
-            if (!apps.Exists(x => x.name == app.name)) apps.Add(app);
+            object pause; if (a.TryGetValue("pause", out pause) && pause is bool) app.pause = (bool)pause;
+            App had = apps.Find(x => x.name == app.name);
+            if (had == null) apps.Add(app); else if (had.pause == null) had.pause = app.pause;
         }
     }
 
     public void Save() {
         var d = new Dictionary<string, object>();
         d["device"] = device; d["servers"] = servers; d["token"] = token;
+        if (update != null) d["update"] = update;
+        if (dashboard != DashboardPort) d["dashboard"] = dashboard;
         var sp = new Dictionary<string, object>();
         foreach (var kv in spaces) { var o = new Dictionary<string, object>(); o["path"] = kv.Value.path; o["ignore"] = kv.Value.ignore; sp[kv.Key] = o; }
         d["spaces"] = sp;
         var ap = new List<object>();
-        foreach (var a in apps) { var o = new Dictionary<string, object>(); o["name"] = a.name; o["processes"] = a.processes; if (a.spaces.Count > 0) o["spaces"] = a.spaces; ap.Add(o); }
+        foreach (var a in apps) { var o = new Dictionary<string, object>(); o["name"] = a.name; o["processes"] = a.processes; if (a.spaces.Count > 0) o["spaces"] = a.spaces; if (a.pause != null) o["pause"] = a.pause.Value; ap.Add(o); }
         d["apps"] = ap;
         string json = new JavaScriptSerializer().Serialize(d);
         File.WriteAllText(FilePath + ".new", Json.Pretty(json), new UTF8Encoding(false));
@@ -249,17 +264,18 @@ class Api {
     }
     public volatile string ServerName = "the sync server";
 
-    class Found { public string url, role, name; public long term; }
+    public class Found { public string url, role, name; public long term; public int ms; }
 
-    static Found Look(string url) {
+    public static Found Look(string url) {
         try {
+            var clock = Stopwatch.StartNew();
             var r = (HttpWebRequest)WebRequest.Create(url + "/api/v1/health");
             r.Timeout = 3000; r.ReadWriteTimeout = 3000; r.Proxy = null; r.KeepAlive = false;
             using (var resp = (HttpWebResponse)r.GetResponse()) {
                 var d = Read(resp);
                 object v;
                 return new Found { url = url, role = d.TryGetValue("role", out v) ? v as string : "primary",
-                    name = d.TryGetValue("name", out v) ? v as string : null, term = d.TryGetValue("term", out v) ? Convert.ToInt64(v) : 1 };
+                    name = d.TryGetValue("name", out v) ? v as string : null, term = d.TryGetValue("term", out v) ? Convert.ToInt64(v) : 1, ms = (int)clock.ElapsedMilliseconds };
             }
         } catch { return null; }
     }
@@ -315,11 +331,24 @@ class Api {
         r.Headers["Authorization"] = "Bearer " + cfg.token;
         r.Headers["X-Sync-Term"] = Term.ToString();
         r.KeepAlive = true;
+        r.ServicePoint.SetTcpKeepAlive(true, 600000, 30000);  // an empty packet every 10 minutes shows whether the other end is still there
         return r;
     }
 
-    public Dictionary<string, object> Json(string method, string path, object body, int timeoutMs, out int status) {
+    // Waits until something changes. While the grid sleeps this is one silent connection, for hours.
+    volatile HttpWebRequest line;
+    public Dictionary<string, object> Wait(long rev, bool asleep, out int status) {
+        try {
+            return Json("GET", "/api/v1/wait?since=" + rev + "&asleep=" + (asleep ? 1 : 0) + "&device=" + Uri.EscapeDataString(cfg.device) + "&timeout=" + (asleep ? 21600 : 25),
+                null, asleep ? 21660000 : 40000, out status, r => { line = r; });
+        } finally { line = null; }
+    }
+    // The other end may be gone without a word, for example after this PC slept.
+    public void EndWait() { var r = line; if (r != null) try { r.Abort(); } catch { } }
+
+    public Dictionary<string, object> Json(string method, string path, object body, int timeoutMs, out int status, Action<HttpWebRequest> with = null) {
         HttpWebRequest r = Req(method, path, timeoutMs);
+        if (with != null) with(r);
         try {
             if (body != null) {
                 byte[] b = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(body));
@@ -443,6 +472,12 @@ class SyncEngine {
     public readonly Api Api;
     public volatile string Status = "starting";
     public long LastRev;
+    public volatile bool Offline = true;  // no server in charge can be reached
+    public volatile bool Asleep;  // the whole grid is in sync and quiet: say nothing until something changes
+    readonly ManualResetEvent back = new ManualResetEvent(false);
+    public void ServerIsBack() { if (Offline) back.Set(); }
+    // Waits before the next try, but not a moment longer than until a server in charge is seen.
+    public void WaitForServer(int ms) { if (back.WaitOne(ms)) { Thread.Sleep(200); back.Reset(); } }
     static readonly Mutex passMutex = new Mutex(false, Program.MutexName("pass"));
 
     readonly Dictionary<string, Rules> rules = new Dictionary<string, Rules>();
@@ -455,9 +490,10 @@ class SyncEngine {
     public bool Ignored(string space, string rel) { return rules[space].Ignored(rel); }
 
     // The first watched program that runs here (and uses this space, when one is given), or null.
-    public string Running(string space = null) {
+    public string Running(string space = null, bool pausing = false) {
         foreach (var a in Cfg.apps) {
-            if (space != null && a.spaces.Count > 0 && !a.spaces.Contains(space)) continue;
+            if (space != null && !a.Uses(space)) continue;
+            if (pausing && a.pause != true) continue;
             foreach (string n in a.processes) {
                 var ps = Process.GetProcessesByName(Regex.Replace(n, @"\.exe$", "", RegexOptions.IgnoreCase));
                 foreach (var p in ps) p.Dispose();
@@ -668,8 +704,15 @@ class SyncEngine {
         return changes;
     }
 
-    // One pass over every space. Returns true when nothing was left waiting.
-    public bool Pass(out int changes) {
+    // The spaces that a running program with "pause" uses. Nothing in them is read, sent or fetched until it closes.
+    public HashSet<string> Paused() {
+        var r = new HashSet<string>();
+        foreach (string space in Cfg.spaces.Keys) if (Running(space, true) != null) r.Add(space);
+        return r;
+    }
+
+    // One pass over every space, except those in `skip`. Returns true when nothing was left waiting.
+    public bool Pass(out int changes, HashSet<string> skip = null) {
         changes = 0;
         bool pending = false;
         bool got = false;
@@ -677,7 +720,7 @@ class SyncEngine {
             got = passMutex.WaitOne(TimeSpan.FromMinutes(10));
         } catch (AbandonedMutexException) { got = true; }
         try {
-            foreach (var kv in Cfg.spaces) changes += SyncSpace(kv.Key, Config.Expand(kv.Value.path).TrimEnd('\\'), ref pending);
+            foreach (var kv in Cfg.spaces) if (skip == null || !skip.Contains(kv.Key)) changes += SyncSpace(kv.Key, Config.Expand(kv.Value.path).TrimEnd('\\'), ref pending);
         } finally { if (got) passMutex.ReleaseMutex(); }
         Status = (pending ? "waiting on some files" : "in sync") + " · " + DateTime.Now.ToString("HH:mm:ss");
         return !pending;
@@ -699,12 +742,13 @@ class SyncEngine {
         catch (Exception e) { Log.Write("sync once failed: " + e); return 1; }
     }
 
-    public void Heartbeat(string status) {
+    public bool Heartbeat(string status) {
         try {
             var b = new Dictionary<string, object>(); b["device"] = Cfg.device; b["version"] = Program.Version; b["status"] = status;
             int st; var d = Api.Json("POST", "/api/v1/devices/heartbeat", b, 10000, out st);
             object v; if (st == 200 && d.TryGetValue("servers", out v)) Cfg.Learn(v as System.Collections.ArrayList);
-        } catch { }
+            return st == 200;
+        } catch { return false; }
     }
 
     // 0 ok, 3 another machine holds it (its name on stdout), 2 server unreachable
@@ -731,9 +775,11 @@ class SyncEngine {
 
 static class Agent {
     static SyncEngine eng;
-    static volatile bool dirty = true;
+    static volatile bool dirty = true, asked = false;  // asked: "Sync now" also syncs what is paused
+    static volatile HashSet<string> paused = new HashSet<string>();
     static DateTime lastEvent = DateTime.MinValue;
     static NotifyIcon tray;
+    static LocalDashboard dash;
     static Mutex single;
     static readonly List<FileSystemWatcher> watchers = new List<FileSystemWatcher>();
 
@@ -750,22 +796,25 @@ static class Agent {
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size };
             string space = kv.Key, rootCopy = root;
             FileSystemEventHandler h = (s, a) => {
+                if (paused.Contains(space)) return;  // everything is compared once the program closes
                 string rel = a.FullPath.Substring(rootCopy.Length).TrimStart('\\').Replace('\\', '/');
                 if (eng.Ignored(space, rel)) return;
                 dirty = true; lastEvent = DateTime.UtcNow;
             };
             w.Changed += h; w.Created += h; w.Deleted += h;
-            w.Renamed += (s, a) => { dirty = true; lastEvent = DateTime.UtcNow; };
-            w.Error += (s, a) => { dirty = true; };
+            w.Renamed += (s, a) => { if (paused.Contains(space)) return; dirty = true; lastEvent = DateTime.UtcNow; };
+            w.Error += (s, a) => { if (paused.Contains(space)) return; dirty = true; };
             w.EnableRaisingEvents = true;
             watchers.Add(w);
         }
 
+        dash = LocalDashboard.Start(e, new Watcher(e));
         Application.EnableVisualStyles();
         tray = new NotifyIcon { Icon = MakeIcon(), Text = "RelayGrid", Visible = true };
         var menu = new ContextMenuStrip();
-        menu.Items.Add("Sync now", null, (s, a) => { dirty = true; lastEvent = DateTime.MinValue; });
+        menu.Items.Add("Sync now", null, (s, a) => { asked = true; dirty = true; lastEvent = DateTime.MinValue; });
         menu.Items.Add("Open dashboard", null, (s, a) => {
+            if (dash != null) { Process.Start(dash.Url); return; }
             string b = eng.Api.BaseUrl ?? eng.Cfg.servers[0];
             Process.Start(b + "/?token=" + Uri.EscapeDataString(eng.Cfg.token));
         });
@@ -781,8 +830,9 @@ static class Agent {
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Quit RelayGrid", null, (s, a) => { tray.Visible = false; Application.Exit(); });
         tray.ContextMenuStrip = menu;
-        tray.DoubleClick += (s, a) => { dirty = true; lastEvent = DateTime.MinValue; };
+        tray.DoubleClick += (s, a) => { asked = true; dirty = true; lastEvent = DateTime.MinValue; };
 
+        try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
         new Thread(Worker) { IsBackground = true, Name = "sync" }.Start();
         new Thread(LongPoll) { IsBackground = true, Name = "poll" }.Start();
         Application.Run();
@@ -808,22 +858,37 @@ static class Agent {
 
     static void LongPoll() {
         while (true) {
+            if (paused.Count > 0 && paused.Count == eng.Cfg.spaces.Count) { eng.Asleep = false; Thread.Sleep(2000); continue; }
             try {
                 int st;
-                var d = eng.Api.Json("GET", "/api/v1/wait?since=" + eng.LastRev + "&timeout=25", null, 40000, out st);
-                if (st == 200 && Convert.ToInt64(d["rev"]) > eng.LastRev) { dirty = true; }
-            } catch { Thread.Sleep(15000); }
+                var d = eng.Api.Wait(eng.LastRev, eng.Asleep, out st);
+                object z;
+                bool more = st == 200 && Convert.ToInt64(d["rev"]) > eng.LastRev;
+                eng.Asleep = st == 200 && !more && d.TryGetValue("sleep", out z) && true.Equals(z);
+                if (st != 200) Thread.Sleep(3000);
+                if (more) { dirty = true; Thread.Sleep(1000); }  // the server answers at once until the pass is done
+            } catch { if (eng.Asleep) { eng.Asleep = false; dirty = true; } Thread.Sleep(3000); while (eng.Offline) Thread.Sleep(500); }  // Worker looks for the server
         }
     }
 
     static void Worker() {
         DateTime lastFull = DateTime.MinValue, lastBeat = DateTime.MinValue, lastLock = DateTime.MinValue;
-        bool down = false; string lastWhy = null, was = null;
+        bool down = false, slept = false; int tries = 0; string lastWhy = null, was = null;
+        DateTime rested = DateTime.UtcNow;
         while (true) {
             try {
+                if ((DateTime.UtcNow - rested).TotalSeconds > 30) { eng.Asleep = false; eng.Api.EndWait(); dirty = true; }  // this PC itself was asleep
+                bool sleeps = eng.Asleep;
+                if (sleeps != slept) {
+                    Log.Write(sleeps ? "everything is in sync and quiet; sleeping until something changes" : "awake again");
+                    if (sleeps) SetTip("asleep, everything is in sync"); else { lastBeat = DateTime.MinValue; SetTip(eng.Status); }
+                    slept = sleeps;
+                }
                 string app = eng.Running();
+                paused = app == null ? new HashSet<string>() : eng.Paused();
+                bool allPaused = paused.Count > 0 && paused.Count == eng.Cfg.spaces.Count;
                 if (app != null) {
-                    if (was == null) Log.Write(app + " started here; incoming changes to its folders wait until it closes");
+                    if (was == null) Log.Write(app + " started here; " + (paused.Count > 0 ? "syncing is paused until it closes" : "incoming changes to its folders wait until it closes"));
                     if (was != app || (DateTime.UtcNow - lastLock).TotalSeconds >= 45) {
                         string holder;
                         if (eng.Lock("acquire", app, out holder) == 3) Log.Write("warning: " + holder + " is using it too");
@@ -834,33 +899,40 @@ static class Agent {
                     dirty = true; lastEvent = DateTime.MinValue;
                 }
                 bool due = dirty && (DateTime.UtcNow - lastEvent).TotalSeconds >= 2;
-                if (due || (DateTime.UtcNow - lastFull).TotalMinutes >= 5 || (was != null && app == null)) {
-                    dirty = false;
+                bool now = asked;
+                if (now || (!allPaused && (due || (DateTime.UtcNow - lastFull).TotalMinutes >= (sleeps ? 60 : 5) || (was != null && app == null)))) {
+                    dirty = asked = false;
                     int ch;
-                    bool clean = eng.Pass(out ch);
+                    bool clean = eng.Pass(out ch, now ? null : paused);
                     if (!clean) { dirty = true; lastEvent = DateTime.UtcNow; }
-                    lastFull = DateTime.UtcNow;
+                    lastFull = DateTime.UtcNow; eng.Offline = false; tries = 0;
                     if (down) { Log.Write(eng.Api.ServerName + " reachable, syncing again"); down = false; }
                     if (app == null && was != null) { string h; eng.Lock("release", null, out h); }
                     SetTip((app != null ? app + " · " : "") + eng.Status);
                     if (ch > 0) eng.Heartbeat((app != null ? "in use; " : "") + eng.Status);
-                }
-                if ((DateTime.UtcNow - lastBeat).TotalSeconds >= 60) {
-                    eng.Heartbeat((app != null ? "in use; " : "") + eng.Status);
-                    lastBeat = DateTime.UtcNow;
+                } else if (allPaused && was != app) SetTip("paused while " + app + " runs");
+                if (sleeps ? lastBeat == DateTime.MinValue : (DateTime.UtcNow - lastBeat).TotalSeconds >= 60) {
+                    if (allPaused) eng.Offline = !eng.Heartbeat("in use; syncs when " + app + " closes");
+                    else eng.Heartbeat(paused.Count > 0 ? "in use; syncs when " + app + " closes" : (app != null ? "in use; " : "") + eng.Status);
+                    lastBeat = eng.Offline ? DateTime.UtcNow.AddSeconds(-50) : DateTime.UtcNow;
                 }
                 was = app;
+                if (app == null && !dirty && Updater.Ready(eng.Cfg)) { tray.Visible = false; Environment.Exit(0); }
             } catch (ServerDown e) {
                 if (!down || e.Message != lastWhy) Log.Write("offline: " + e.Message + " (will keep trying)");
                 lastWhy = e.Message; down = true; dirty = true; lastEvent = DateTime.UtcNow;
                 SetTip(e is ServerBehind ? "paused, see the log" : "no server, retrying");
-                Thread.Sleep(15000);
+                eng.Offline = true;
+                if (eng.Asleep) { eng.Asleep = false; eng.Api.EndWait(); }  // that one waits for a server that is gone
+                eng.WaitForServer(Math.Min(2000 << Math.Min(tries++, 3), 15000));
+                lastBeat = DateTime.MinValue;  // say hello as soon as one answers
             } catch (Exception e) {
                 Log.Write("sync error: " + e.Message);
                 dirty = true; lastEvent = DateTime.UtcNow;
                 Thread.Sleep(10000);
             }
-            Thread.Sleep(1000);
+            rested = DateTime.UtcNow;
+            for (int i = 0; i < (paused.Count > 0 ? 4 : 1) && !asked; i++) Thread.Sleep(1000);
         }
     }
 }

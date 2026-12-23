@@ -47,8 +47,25 @@ sequenceDiagram
     Note over A: becomes a copy and catches up
 ```
 
-**The returning server becomes a copy.** It doesn't take its place back by itself, so a server that keeps crashing can't cause
-repeated switches.
+**The returning server becomes a copy.** Unless it is the main server, it stays one.
+
+### The main server takes its place back
+
+Set `RELAYGRID_MAIN=1` on the server you want in charge. When it returns it is a copy at first, like any other. It then
+
+1. fetches every change it missed,
+2. compares all its files with the server in charge,
+3. stays in sync for `RELAYGRID_RETURN_AFTER` seconds, and
+4. asks the other one to stop taking changes, fetches the very last ones, and takes charge.
+
+If any step fails it stays a copy and tries again later. Each return within an hour doubles the wait, so a server that keeps
+crashing can't cause switch after switch. If you put another server in charge on the dashboard while the main server is
+running, that choice stands until the main server restarts.
+
+### What every server knows
+
+All servers tell each other about themselves and about the machines they heard from. So the dashboard of each of them, also of a
+copy, shows every server and machine, who is using what, and when servers went away and came back.
 
 ### What happens to the very last changes?
 
@@ -64,6 +81,19 @@ and becomes a copy. Nothing is interrupted.
 
 ## Updating
 
+### By itself
+
+With `RELAYGRID_UPDATE=github` a server looks for a new release every six hours, and as soon as another server has one. It checks the
+SHA-256 of each file, starts the new version on a copy of the database, and only then changes over, which takes seconds. Copies go
+first, the server in charge last, and nobody updates while a watched program runs. A version that fails twice is dropped for the last
+good one. Downloaded versions and a copy of the database from just before are in `data/update`.
+
+Only published releases count, not every commit. The container has to restart by itself (`restart: unless-stopped`).
+
+To publish one: raise `VERSION` in `server/app.py`, push, wait for the tests, then `python tools/release.py`.
+
+### By hand
+
 Update one server at a time. A restart shorter than `RELAYGRID_TAKEOVER` causes no takeover.
 
 ```sh
@@ -76,3 +106,16 @@ docker compose build --pull --no-cache && docker compose up -d
   machine meet, the one with the older term steps down, and its changes are handed over as described above.
 - A copy stops before the disk is full, with 2 GB left, and says so on the dashboard.
 - If the server in charge comes back with empty or older data, copies stop copying it and keep what they have.
+
+## Sleep
+
+The server in charge sends the whole grid to sleep when nothing has changed for `RELAYGRID_SLEEP_AFTER` seconds, every server is
+online with a complete copy, no machine has something left to sync, and no watched program runs.
+
+Asleep, nothing runs on a timer: no news between servers, no health checks by the apps, no heartbeats. Each machine and each copy
+holds one silent connection to the server in charge. The system sends an empty packet over it every 10 minutes, to notice when the
+other end is gone. Once an hour each app compares its folders, in case Windows missed a change.
+
+A changed file, a watched program that starts, a lost connection or a switch of servers wakes everyone at once. Opening a dashboard
+asks the servers how they are without waking them. A server that goes away is noticed by its broken connection; one that loses
+power can take about 12 minutes, or until the next change. While a server is offline or a copy is behind, the grid stays awake.

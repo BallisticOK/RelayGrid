@@ -167,7 +167,7 @@ progress{accent-color:var(--direction);width:100%;height:.42rem;display:block}
 .mach,.ver{display:flex;gap:1rem;align-items:center;border-top:1px solid var(--line);padding:1.05rem 0}
 .mach small,.ver small,.grp small,.fold small{margin-top:.25rem}
 .av,.ic{display:grid;place-items:center;border:1px solid #293b51;background:#152334;border-radius:.6rem;width:2.7rem;height:2.7rem;font-size:1.18rem;flex:none;color:#8fcaff}
-.tag{display:inline-flex;padding:.2rem .56rem;border-radius:6px;background:#252c3b;margin-left:auto}
+.tag{flex:none;white-space:nowrap;display:inline-flex;padding:.2rem .56rem;border-radius:6px;background:#252c3b;margin-left:auto}
 .tag.on,.tag.play{background:#0f3048;color:var(--accent)}
 .plot{position:relative}
 .plot>svg{display:block;width:100%;height:auto;background:linear-gradient(to right,#1c2836 1px,transparent 1px) 0 0/8.333% 100%,linear-gradient(#1c2836 1px,transparent 1px) 0 0/100% 25%}
@@ -1221,8 +1221,11 @@ document.addEventListener("click", e => { if (e.target.closest(".logout")) logou
 // Other sync servers this one knows: its copies, or the main server when this is the copy.
 let peerKey="";
 const isCopy=()=>data?.server?.role==="copy";
+// The app on a PC serves this page too (data.local). It then shows the grid as that PC sees it, also when no server answers.
+const noServer=()=>!!data?.server?.offline;
+const reach=p=>!p.pc?"":p.pc.up?`<small>${esc(data.local?.device||"This PC")} reaches it in ${Math.round(p.pc.ms)} ms</small>`:p.online?`<small>${esc(data.local?.device||"This PC")} can’t reach it, but another server can</small>`:"";
 // The address of a server that suits how this page was opened (home network or Tailscale).
-function peerUrl(p){const at=h=>/^100\./.test(h)?"ts":"lan",want=at(location.hostname),list=(p.urls||[]).filter(u=>originOf(u)===u);return list.find(u=>at(new URL(u).hostname)===want)||list[0]||""}
+function peerUrl(p){if(p.pc?.url&&originOf(p.pc.url)===p.pc.url)return p.pc.url;const at=h=>/^100\./.test(h)?"ts":"lan",want=at(location.hostname),list=(p.urls||[]).filter(u=>originOf(u)===u);return list.find(u=>at(new URL(u).hostname)===want)||list[0]||""}
 const peers=()=>(data?.servers||[]).map(p=>({name:p.name,url:peerUrl(p),urls:p.urls}));
 function peerWords(p){
   if(!p.online)return "Offline";
@@ -1445,17 +1448,17 @@ let rz; addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() 
 // ---------------------------------------------------------------- overview
 function overview(el, fresh) {
   const d = data, L = d.lock, all = folders(), last = all.reduce((a, f) => f.updated > (a?.updated || 0) ? f : a, null);
-  const nFiles = all.reduce((a, f) => a + f.files, 0), behind = d.devices.filter(m => m.online && !(m.status || "").startsWith("in sync"));
+  const nFiles = all.reduce((a, f) => a + f.files, 0), behind = d.devices.filter(m => m.online && !/^(in sync|synced)/.test(m.status || ""));
   const online=d.devices.filter(x=>x.online).length;
   const copies=(d.servers||[]).filter(p=>p.role!=="primary"),main=(d.servers||[]).find(p=>p.role==="primary"),S=d.server||{};
-  const head = isCopy() ? (S.state==="stopped"?"Copying has stopped":S.state==="copying"?"Copying files":main&&!main.online?`${esc(main.name)} is offline`:"Full copy, up to date") : !online ? (d.devices.length?"Machines offline":"Waiting for a machine") : L.held ? `${esc(L.app||"In use")} ${L.app?"is running ":""}on ${esc(L.device)}` : behind.length ? "Catching up" : online<d.devices.length ? "Online machines in sync" : "Everything is in sync";
+  const head = noServer() ? "No server can be reached" : isCopy() ? (S.state==="stopped"?"Copying has stopped":S.state==="copying"?"Copying files":main&&!main.online?`${esc(main.name)} is offline`:"Full copy, up to date") : !online ? (d.devices.length?"Machines offline":"Waiting for a machine") : L.held ? `${esc(L.app||"In use")} ${L.app?"is running ":""}on ${esc(L.device)}` : behind.length ? "Catching up" : online<d.devices.length ? "Online machines in sync" : "Everything is in sync";
   const away=copies.filter(p=>!p.online||p.state==="stopped"),safe=copies.filter(p=>p.online&&p.state==="in sync"&&!p.behind);
   const names=l=>esc(l.map(p=>p.name).join(" and "));
   const extra=away.length?` ${names(away)} isn’t copying right now.`:safe.length?` Also saved on ${names(safe)}.`:copies.length?` ${names(copies)} is catching up.`:"";
-  const sub = isCopy() ? (S.state==="stopped"?`${esc(S.note)}. Everything already copied is safe here.`:S.note?esc(S.note)+"."+(S.state==="waiting"?" This server takes over about a minute after one of your PCs can’t reach it either.":""):`Everything on ${esc(main?.name||"the main server")} is also stored here${S.verified?", last compared "+ago(S.verified,now()):""}.`) : L.held ? `For ${dur(now() - L.since)}. Its changes upload as they are written, and other machines are told to wait.`
+  const sub = noServer() ? `${esc(d.local?.device||"This PC")} keeps trying. Your files are safe on it, and changes are sent as soon as a server answers. `+(d.local?.known?`Below is what was known ${ago(d.local.known,Date.now()/1000)}.`:"") : isCopy() ? (S.state==="stopped"?`${esc(S.note)}. Everything already copied is safe here.`:S.note?esc(S.note)+"."+(S.state==="waiting"?" This server takes over about a minute after one of your PCs can’t reach it either.":""):`Everything on ${esc(main?.name||"the main server")} is also stored here${S.verified?", last compared "+ago(S.verified,now()):""}.`) : L.held ? `For ${dur(now() - L.since)}. ${d.devices.some(m=>m.name===L.device&&(m.status||"").includes("syncs when"))?"Its changes are sent when it closes":"Its changes upload as they are written"}, and other machines are told to wait.`
     : behind.length ? `${esc(behind.map(m => m.name).join(" and "))} still has changes to sync.`
     : last?.updated ? `Last change ${ago(last.updated, now())} in ${esc(last.name)} from ${esc(last.device)}.` : "Nothing has synced yet.";
-  if(fresh || !$("#map") || !!d.servers?.length!==!!$("#serverRows"))el.innerHTML=`
+  if(fresh || !$("#map") || !!d.servers?.length!==!!$("#serverRows") || !!d.events?.length!==!!$("#comings"))el.innerHTML=`
     <section class="hero card"><div class="say">
       <div class="eyebrow">${icon("sync")} Sync status</div>
       <div class="big" id="hHead"></div><p id="hSub"></p>
@@ -1469,15 +1472,16 @@ function overview(el, fresh) {
       </div>
       <div class="stacked">
         ${d.servers?.length?`<section class="card"><header><h2>${icon("server")}Sync servers</h2><small id="serverCount"></small></header><div id="serverRows"></div></section>`:""}
-        <section class="card" ${isCopy()?"hidden":""}><header><h2>${icon("pc")}Machines</h2><small id="onlineCount"></small></header><div id="machines"></div></section>
+        <section class="card"><header><h2>${icon("pc")}Machines</h2><small id="onlineCount"></small></header><div id="machines"></div></section>
+        ${d.events?.length?`<section class="card"><header><h2>${icon("history")}Server events</h2><small>${d.local?"Seen from "+esc(d.local.device):""}</small></header><div id="comings"></div></section>`:""}
         <section class="card"><header><h2>${icon("chip")}Server load</h2></header><div id="load" class="load"></div></section>
       </div>
     </div>
     <section class="card recent"><header><h2>${icon("history")}Latest changes</h2><a class="btn sm" href="#activity">See all</a></header><div id="latest"></div></section>`;
   $("#onlineCount").textContent=online+" / "+d.devices.length+" online";
-  if(!$("#lead")&&isCopy()){const b=document.createElement("button");b.className="btn";b.id="lead";b.textContent="Put this server in charge";$("#playing").before(b);b.onclick=leadAsk}else if($("#lead")&&!isCopy())$("#lead").remove();
-  $("#playing").textContent=isCopy()?"Backup copy":L.held?(L.app?L.app+" running":"In use"):"";
-  $("#hHead").innerHTML = head; $("#hSub").innerHTML = (isCopy()?sub:sub+extra)+(S.took_over&&!isCopy()?` ${esc(S.name)} has been in charge since ${esc(when(S.took_over.t))}.`:"")+(S.rescued?` ${plural(S.rescued,"older version")} set aside in the rescued folder on ${esc(S.name)}.`:"");
+  if(!$("#lead")&&isCopy()&&!noServer()){const b=document.createElement("button");b.className="btn";b.id="lead";b.textContent="Put this server in charge";$("#playing").before(b);b.onclick=leadAsk}else if($("#lead")&&(!isCopy()||noServer()))$("#lead").remove();
+  $("#playing").textContent=noServer()?"Offline":d.sleep?.asleep&&!noServer()?"Asleep":isCopy()?"Backup copy":L.held?(L.app?L.app+" running":"In use"):"";
+  $("#hHead").innerHTML = head; $("#hSub").innerHTML = (d.sleep?.asleep&&!noServer()?`The servers have been asleep for ${dur(now()-d.sleep.since)}. The next change wakes them. `:"")+(isCopy()||noServer()?sub:sub+extra)+(S.took_over&&!isCopy()&&!noServer()?` ${esc(S.name)} has been in charge since ${esc(when(S.took_over.t))}.`:"")+(S.rescued?` ${plural(S.rescued,"older version")} set aside in the rescued folder on ${esc(S.name)}.`:"");
   const s = d.storage;
   count($("#k0"), nFiles, n => Math.round(n).toLocaleString()); count($("#k1"), s.versions, n => Math.round(n).toLocaleString());
   count($("#k2"), s.stored_bytes, fmtSize); count($("#k3"), s.disk_free, fmtSize);
@@ -1485,13 +1489,14 @@ function overview(el, fresh) {
       <div><b>${esc(m.name)}</b><small>${esc((m.status || "").split(" · ")[0] || "No status yet")}, seen ${ago(m.seen, now())}</small><small class="faint">Sync app ${esc(m.version)}, ${esc(m.addr)}</small></div>
       ${L.held && L.device === m.name ? `<span class="tag play">${icon("play")}In use</span>` : `<span class="tag ${m.online ? "on" : ""}">${m.online ? "Online" : "Offline"}</span>`}</div>`).join("") : `<div class="none">No machine has checked in yet.</div>`;
   if($("#serverRows")){
-    const own={name:S.name,online:true,role:S.role,rev:d.rev,state:S.state,self:true,files:nFiles,stored_bytes:s.stored_bytes,disk_free:s.disk_free,disk_total:s.disk_total,host:d.host,verified:S.verified};
-    $("#serverCount").textContent=(1+d.servers.filter(p=>p.online).length)+" / "+(1+d.servers.length)+" online";
+    const own={name:S.name,online:!noServer(),pc:S.pc,main:S.main,seen:d.local?.known,role:S.role,rev:d.rev,state:S.state,self:true,files:nFiles,stored_bytes:s.stored_bytes,disk_free:s.disk_free,disk_total:s.disk_total,host:d.host,verified:S.verified};
+    $("#serverCount").textContent=(!noServer()+d.servers.filter(p=>p.online).length)+" / "+(1+d.servers.length)+" online";
     $("#serverRows").innerHTML=[own,...d.servers].map(p=>{const url=p.self?"":peerUrl(p),bad=!p.online||p.state==="stopped";
       return `<div class="mach"><div class="av" style="color:${p.role==="primary"?"var(--accent)":"var(--peer)"}">${icon("server")}</div>
-      <div><b>${esc(p.name)}</b>${p.online&&p.host?`<small>Load ${Math.round(100*p.host.load/p.host.cpus)}%, memory ${Math.round(100-100*p.host.mem_free/p.host.mem_total)}%, disk ${Math.round(100-100*p.disk_free/p.disk_total)}% used</small>`:""}<small>${plural(p.files,"file")}, ${fmtSize(p.stored_bytes)} with history, ${fmtSize(p.disk_free)} free</small><small class="faint">${p.role==="primary"?(p.online?"In charge: takes every change":"Was in charge"):p.note&&bad?esc(p.note):p.verified?"Matched with the main server "+ago(p.verified,now()):"Not compared yet"}${p.online?"":", seen "+ago(p.seen,now())}</small>${url?`<small><a href="${esc(url)}/#live" target="_blank" rel="noreferrer noopener">Open its dashboard</a></small>`:""}</div>
-      <span class="tag ${bad?"":"on"}">${p.role==="primary"?(p.online?"In charge":"Offline"):p.self?(S.state==="in sync"?"Full copy":S.state==="stopped"?"Stopped":"Copying"):peerWords(p)}</span></div>`}).join("");
+      <div><b>${esc(p.name)}</b>${p.online&&p.host?`<small>Load ${Math.round(100*p.host.load/p.host.cpus)}%, memory ${Math.round(100-100*p.host.mem_free/p.host.mem_total)}%, disk ${Math.round(100-100*p.disk_free/p.disk_total)}% used</small>`:""}<small>${plural(p.files,"file")}, ${fmtSize(p.stored_bytes)} with history, ${fmtSize(p.disk_free)} free</small><small class="faint">${p.role==="primary"?(p.online?(p.main?"Main server, in charge":"In charge: takes every change"):"Was in charge"):p.note&&bad?esc(p.note):p.verified?"Matched with the main server "+ago(p.verified,now()):"Not compared yet"}${p.main&&p.role!=="primary"?". Main server, takes charge again once it has everything":""}${p.online?"":", seen "+ago(p.seen,p.self?Date.now()/1000:now())}</small>${reach(p)}${url?`<small><a href="${esc(url)}/#live" target="_blank" rel="noreferrer noopener">Open its dashboard</a></small>`:""}</div>
+      <span class="tag ${bad?"":"on"}">${p.role==="primary"?(p.online?(d.sleep?.asleep&&!noServer()?"In charge, asleep":"In charge"):"Offline"):!p.online?"Offline":d.sleep?.asleep&&!noServer()&&!p.behind&&p.state!=="stopped"?"Asleep":p.self?(S.state==="in sync"?"Full copy":S.state==="stopped"?"Stopped":"Copying"):peerWords(p)}</span></div>`}).join("");
   }
+  if($("#comings"))$("#comings").innerHTML=d.events.slice(0,6).map(e=>`<div class="mach"><div class="av" style="color:${e.kind==="down"?"var(--faint)":e.kind==="charge"?"var(--accent)":"var(--peer)"}">${icon(e.kind==="down"?"x":"server")}</div><div><b>${esc(e.server)}</b><small>${esc(e.kind==="charge"?"In charge: "+e.text:e.kind==="copy"?"Became a copy: "+e.text:e.kind==="sleep"?"Fell asleep: "+e.text:e.kind==="wake"?"Woke up: "+e.text:e.text)}</small></div><small class="faint" style="margin-left:auto;white-space:nowrap">${ago(e.t,d.local?Date.now()/1000:now())}</small></div>`).join("");
   $("#latest").innerHTML = groupsHtml(groups(d.recent).slice(0, 5));
   $("#asTable").textContent = asTable ? "Chart" : "Table";
   $("#asTable").onclick = () => { asTable = !asTable; $("#asTable").textContent = asTable ? "Chart" : "Table"; drawChart(true); };
@@ -1950,7 +1955,7 @@ const Live = (() => {
   }
   function update(){
     fs=mini||embedded&&innerHeight<400&&!cinema?[]:folders();stations=[...data.devices].sort((a,b)=>(devIcon(a.name)==="laptop")-(devIcon(b.name)==="laptop")).concat((data.servers||[]).map(p=>({name:p.name,online:p.online,peer:p})));
-    const sig=JSON.stringify([displayAlias,fleet[0],fs.map(key),stations.map(d=>d.name)]);
+    const sig=JSON.stringify([displayAlias,fleet[0],noServer(),fs.map(key),stations.map(d=>d.name)]);
     if(sig!==modelKey){
       modelKey=sig;
       $id("nodes").innerHTML=[{name:displayAlias||fleet[0]?.[1]||homeName},...stations].map((d,i)=>`<div class="node ${i?"client":"host"}${d.peer?" peer":""}" id="unit${i}">
@@ -1972,7 +1977,7 @@ const Live = (() => {
       $id("telemetry").innerHTML=(h?meter("Load",100*h.load/h.cpus)+meter("RAM",100*(1-h.mem_free/h.mem_total)):"")+meter("Disk",100*(1-d.disk_free/d.disk_total));
       $("#unit0 .status").title="Revision "+data.rev;
     }
-    specs(0,data.host,data.storage,true);
+    specs(0,data.host,data.storage,!noServer());
     stations.forEach((d,i)=>{if(d.peer)specs(i+1,d.peer.host,d.peer,d.online)});
     statuses();
     dirty=true;
@@ -1985,7 +1990,8 @@ const Live = (() => {
   }
   function statuses(){
     const s=$("#unit0 .status");
-    s.textContent=connected?(mini?"Online":"Rev "+data.rev):"Connecting";s.classList.toggle("absent",!connected);
+    const up=connected&&!noServer();
+    s.textContent=noServer()?"Offline":connected?(mini?"Online":"Rev "+data.rev):"Connecting";s.classList.toggle("absent",!up);$id("unit0").classList.toggle("offline",noServer());
     stations.forEach((d,i)=>{
       let u=$id("unit"+(i+1)),s=$(".status",u);
       u.classList.toggle("offline",!d.online);s.classList.toggle("absent",!d.online);
@@ -2059,7 +2065,7 @@ const Live = (() => {
           label.textContent=ix?"Download":"Upload";
           root.append(label);
         }
-        wire(w+d.name,`M${points[0]} ${points[1]}C${m} ${points[1]} ${m} ${points[3]} ${points[2]} ${points[3]}`,d.online?w:"disconnected",true);
+        wire(w+d.name,`M${points[0]} ${points[1]}C${m} ${points[1]} ${m} ${points[3]} ${points[2]} ${points[3]}`,d.online&&!noServer()?w:"disconnected",true);
       });
     });
     fs.forEach((f,i)=>{
@@ -2188,7 +2194,7 @@ const Live = (() => {
       if(e.device&&e.kind!=="lock"&&e.kind!=="change"&&!stations.some(d=>d.name===e.device))refreshDevices();
       if(e.kind==="talk"&&e.topic==="heartbeat"&&e.way==="down"&&stations.some(d=>d.name===e.device&&!d.online))refreshDevices();
       if(e.kind==="hello"){
-        connected=true;statuses();live("on","Connected");
+        connected=true;statuses();if(!noServer())live("on","Connected");
         moving.clear();
         for(const f of e.moving)transfer(f,true);
         dirty=true;
@@ -2384,7 +2390,7 @@ const Live = (() => {
 function live(state, text) { if(state==="on"&&Live.disconnected)return; $("#liveDot").className = "dot " + state; $("#liveText").textContent = text; if($(".maphead"))$(".maphead").dataset.state=text; }
 async function load() {
   const d = await getJson("/api/v1/overview"), first = !data;
-  if(data&&d.now<data.now&&d.rev<data.rev&&d.uptime>=data.uptime)return;
+  if(data&&d.server?.name===data.server?.name&&!d.local&&d.now<data.now&&d.rev<data.rev&&d.uptime>=data.uptime)return;
   d.at = performance.now();
   const moved = data && d.rev !== data.rev;
   freshRev = first ? d.rev : moved ? data.rev : freshRev;
@@ -2392,8 +2398,8 @@ async function load() {
   assignColors();
   if(d.server?.name&&(first||d.server.name!==homeName||JSON.stringify(peers())!==peerKey)){homeName=d.server.name;peerKey=JSON.stringify(peers());serverLinks()}
   $("#app").classList.remove("hidden");
-  $("#srv").textContent = `Server ${d.version}, up ${dur(d.uptime)}`;
-  live("on", "Connected");
+  $("#srv").textContent = `${d.local?`Seen from ${d.local.device}${noServer()?"":", through "+d.server.name}. `:""}${noServer()?"":`Server ${d.version}, up ${dur(d.uptime)}${d.update?.offer?`, updating to ${d.update.offer}`:d.update?.on?", updates itself":""}`}`;
+  live(noServer()?"off":"on", noServer()?"No server":"Connected");
   if (first) { route(); return; }
   if (moved) {
     const g = groups(d.recent.filter(c => c.rev > freshRev));
@@ -2409,8 +2415,8 @@ async function poll() {
     try {
       const w = await getJson(`/api/v1/wait?since=${data.rev}&timeout=25`);
       if (!data){polling=false;return}
-      if (w.rev !== data.rev || w.lock.held !== data.lock.held || w.lock.device !== data.lock.device) { await new Promise(r=>setTimeout(r,220)); await load(); }
-      live("on", "Connected");
+      if (w.rev !== data.rev || w.lock.held !== data.lock.held || w.lock.device !== data.lock.device || w.stamp !== data.local?.stamp || (w.sleep !== undefined && w.sleep !== !!data.sleep?.asleep)) { await new Promise(r=>setTimeout(r,220)); await load(); }
+      live(noServer()?"off":"on", noServer()?"No server":"Connected");
     } catch (e) {
       if (!data||e.message === "unauthorized") { polling = false; return; }
       live("off", "Reconnecting…"); await new Promise(r => setTimeout(r, 5000));

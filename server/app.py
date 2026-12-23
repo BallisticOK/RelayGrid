@@ -21,18 +21,24 @@ import json
 import os
 import re
 import shutil
+import select
+import socket
+import runpy
 import socketserver
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 import zipfile
 import zlib
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.0.0"
+VERSION = "3.5.0"
 
 
 def env(name, default=""):
@@ -41,6 +47,53 @@ def env(name, default=""):
 
 
 DATA = env("DATA", "/data")
+# Where new versions come from: "github", or the https address of a folder with a server.json. Empty: no updates.
+UPDATE = env("UPDATE", "").strip().rstrip("/")
+if UPDATE.lower() == "github":
+    UPDATE = "https://github.com/BallisticOK/RelayGrid/releases/latest/download"
+UPDATE_EVERY = float(env("UPDATE_EVERY", "21600"))  # seconds between two looks
+UPDATES = os.path.join(DATA, "update")  # downloaded versions, a folder each, and state.json
+
+
+def ver(s):
+    m = re.fullmatch(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})", str(s or ""))
+    return tuple(map(int, m.groups())) if m else (0, 0, 0)
+
+
+def update_state(**new):
+    """good: the last version that stayed up. next: one being tried, `tries` times so far. bad: never again."""
+    p = os.path.join(UPDATES, "state.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        s = {}
+    s = {"good": "", "next": "", "tries": 0, "bad": [], "from": "", **s, **new}
+    if new:
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(s, f)
+        os.replace(p + ".tmp", p)
+    return s
+
+
+def start_newest():
+    """Hands over to the newest downloaded version, if that is newer than this file. Two failed starts, and it is out."""
+    s = update_state()
+    if s["next"] and s["tries"] >= 2:
+        print(f"version {s['next']} did not stay up; going back", flush=True)
+        s = update_state(next="", tries=0, bad=[*s["bad"], s["next"]][-20:])
+    v = s["next"] or s["good"]
+    app = os.path.join(UPDATES, v, "app.py")
+    if ver(v) > ver(VERSION) and os.path.exists(app):
+        if s["next"]:
+            update_state(tries=s["tries"] + 1)
+        os.environ["RELAYGRID_BOOT"] = os.path.abspath(__file__)
+        runpy.run_path(app, run_name="__main__")
+        raise SystemExit
+
+
+if __name__ == "__main__" and UPDATE and not os.environ.get("RELAYGRID_BOOT") and os.path.isdir(UPDATES):
+    start_newest()
 TOKEN = env("TOKEN", "")
 PORT = int(env("PORT", "8790"))
 LOCK_TTL = int(env("LOCK_TTL", "180"))
@@ -48,6 +101,11 @@ NAME = re.sub(r"[^\w .-]", "", env("NAME", ""), flags=re.A).strip()[:40] or "Syn
 START_AS_COPY = bool(env("PRIMARY", "").strip())  # only for the very first start; the role is remembered
 PEERS = {n.strip(): [u.strip().rstrip("/") for u in us.split("|") if u.strip()]  # the other servers: "nova=http://a:1|http://b:1,..."
          for n, _, us in (p.partition("=") for p in env("PEERS", "").split(",") if "=" in p)}
+MAIN = env("MAIN", "").strip().lower() in ("1", "true", "yes", "on")  # takes charge again when it is back and has everything
+RETURN_AFTER = int(env("RETURN_AFTER", "20"))  # seconds the main server has to be in sync before it does
+GREET_EVERY = float(env("GREET_EVERY", "15"))  # seconds between two rounds of news among the servers
+SLEEP_AFTER = float(env("SLEEP_AFTER", "600"))  # seconds without any change until the whole grid goes quiet; 0: never
+HOLD = 6 * 3600  # how long a sleeping machine or copy waits on one silent connection
 TAKEOVER = int(env("TAKEOVER", "60"))  # seconds without the server in charge before a copy steps in
 URLS = [u.strip().rstrip("/") for u in env("URLS", "").split(",") if u.strip()]  # where browsers find it
 MIN_FREE = 2 << 30  # a copy stops before it fills the disk
@@ -158,6 +216,7 @@ CREATE INDEX IF NOT EXISTS files_rev ON files(space, rev);
 CREATE TABLE IF NOT EXISTS devices(name TEXT PRIMARY KEY, version TEXT, status TEXT, seen REAL, addr TEXT);
 CREATE TABLE IF NOT EXISTS servers(name TEXT PRIMARY KEY, info TEXT, seen REAL);
 CREATE INDEX IF NOT EXISTS history_rev ON history(rev);
+CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, t REAL, kind TEXT, server TEXT, text TEXT);
 """
 )
 for row in db.execute("SELECT space, path FROM history GROUP BY space, path ORDER BY MIN(rev)").fetchall():
@@ -270,6 +329,7 @@ class NotInCharge(Exception):
 
 def commit(space, path, sha, size, mtime, deleted, base, device):
     """Change one path if the server still holds `base` there. Returns (ok, row)."""
+    mirror.touch()
     with dblock:
         if mirror.role != "primary":
             raise NotInCharge()
@@ -403,8 +463,12 @@ def place(space, path):
 
 
 def housekeeping():
+    last = 0
     while True:
         time.sleep(3600)
+        if mirror.asleep and time.time() - last < 86400:
+            continue
+        last = time.time()
         try:
             now = time.time()
             for s in [r[0] for r in q("SELECT DISTINCT space FROM history")]:
@@ -465,7 +529,7 @@ def storage_stats():
 # seconds AND a PC that cannot reach the primary either has turned up here.
 HISTORY_COLS = "space, path, sha, size, mtime, deleted, rev, device, updated"
 URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]+$")
-SERVER_ONLINE = 60
+SERVER_ONLINE = max(3, GREET_EVERY * 3)
 
 
 def get_meta(k, default=None):
@@ -479,6 +543,15 @@ def set_meta(k, v):
 
 if not get_meta("server_id"):
     set_meta("server_id", uuid.uuid4().hex)
+
+
+def event(kind, server, text):
+    """The log of the servers: down, up, charge. Every server keeps its own, as it saw things."""
+    try:
+        q("INSERT INTO events(t, kind, server, text) VALUES(?,?,?,?)", (time.time(), kind, server, text[:200]))
+        q("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - 500")
+    except Exception as e:
+        print("event:", e, flush=True)
 
 
 def replica(since, limit):
@@ -508,10 +581,87 @@ def self_report():
     s = storage_stats()
     r = dict(name=NAME, version=VERSION, rev=current_rev(), urls=URLS, host=host_report(), blobs=s["blobs"],
              stored_bytes=s["stored_bytes"], disk_free=s["disk_free"], disk_total=s["disk_total"],
-             files=q("SELECT COUNT(*) FROM files WHERE deleted=0")[0][0], role=mirror.role, term=mirror.term)
+             files=q("SELECT COUNT(*) FROM files WHERE deleted=0")[0][0], role=mirror.role, term=mirror.term, main=MAIN, offer=updates.offer)
     if mirror.role == "copy":
         r.update(state=mirror.state, note=mirror.note, verified=mirror.verified)
     return r
+
+
+# Connections on which a sleeping machine or copy waits. Nothing is sent over them, but a closed one shows.
+held, held_lock = {}, threading.Lock()
+
+
+def keep_alive(sock):
+    """Lets the system notice, with an empty packet every 10 minutes, that the other end is gone."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for o, v in (("TCP_KEEPIDLE", 600), ("TCP_KEEPINTVL", 30), ("TCP_KEEPCNT", 4)):
+            if hasattr(socket, o):
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, o), v)
+    except OSError:
+        pass
+
+
+def look_at_held():
+    """Whoever still holds a connection is there, although it says nothing."""
+    with held_lock:
+        waiting = list(held.items())
+    for k, (server, name, sock) in waiting:
+        try:
+            gone = bool(select.select([sock], [], [], 0)[0]) and not sock.recv(1, socket.MSG_PEEK)
+        except (OSError, ValueError):
+            gone = True
+        if gone:
+            with held_lock:
+                held.pop(k, None)
+        elif server:
+            mirror.heard_from[name] = time.time()
+        else:
+            q("UPDATE devices SET seen=? WHERE name=?", (time.time(), name))
+
+
+# News that servers pass on, so that each of them can show the whole grid. Times travel as ages, because the clocks
+# of two servers may differ.
+def news():
+    look_at_held()
+    now = time.time()
+    n = {"devices": [dict(name=d[0], version=d[1], status=d[2], addr=d[4], age=max(0, now - d[3]))
+                     for d in q("SELECT name, version, status, seen, addr FROM devices ORDER BY seen DESC LIMIT 100")]}
+    if mirror.role == "primary":
+        n["lock"] = lock_share()
+        if mirror.took_over and mirror.took_over.get("chosen"):
+            n["chosen_ago"] = max(0, now - mirror.took_over["t"])
+    return n
+
+
+def is_age(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x < 1e10
+
+
+def learn(b):
+    """Takes in another server's news about the machines; whoever heard from a machine last is right."""
+    now, have = time.time(), dict(q("SELECT name, seen FROM devices"))
+    for d in (b.get("devices") if isinstance(b.get("devices"), list) else [])[:100]:
+        if not isinstance(d, dict) or not isinstance(d.get("name"), str) or not d["name"] or not is_age(d.get("age")):
+            continue
+        name, seen = d["name"][:64], now - d["age"]
+        if seen > have.get(name, 0) + 2:  # more than the time the message took, or two servers would keep a machine alive
+            q("INSERT OR REPLACE INTO devices VALUES(?,?,?,?,?)",
+              (name, str(d.get("version") or "")[:32], str(d.get("status") or "")[:500], seen, str(d.get("addr") or "")[:64]))
+
+
+def lock_share():
+    i, now = lock_info(), time.time()
+    return {"device": i["device"], "app": i["app"], "since": now - i["since"], "seen": now - i["seen"]} if i["held"] else None
+
+
+def lock_adopt(x):
+    """Carries on the lock that the server in charge before held."""
+    if isinstance(x, dict) and isinstance(x.get("device"), str) and is_age(x.get("since")) and is_age(x.get("seen")) and x["seen"] < LOCK_TTL:
+        now = time.time()
+        with dblock:
+            if mirror.role == "primary" and not lock_state["device"]:
+                lock_state.update(device=x["device"][:64], app=str(x.get("app") or "")[:60] or None, since=now - x["since"], seen=now - x["seen"])
 
 
 def clean_report(b):
@@ -520,6 +670,7 @@ def clean_report(b):
     out = {k: num(k) for k in ("rev", "blobs", "stored_bytes", "disk_free", "disk_total", "files", "verified", "term")}
     out.update({k: str(b.get(k) or "")[:200] for k in ("version", "state", "note", "role")})
     out["urls"] = [u for u in (b.get("urls") if isinstance(b.get("urls"), list) else []) if isinstance(u, str) and URL_RE.match(u)][:4]
+    out["main"] = b.get("main") is True
     h = b.get("host")
     out["host"] = {k: h[k] for k in ("load", "cpus", "mem_total", "mem_free")} if isinstance(h, dict) and all(
         isinstance(h.get(k), (int, float)) for k in ("load", "cpus", "mem_total", "mem_free")) else None
@@ -527,15 +678,24 @@ def clean_report(b):
 
 
 def servers_report():
-    now, rev = time.time(), current_rev()
-    if mirror.role == "copy":
-        p = mirror.primary
-        return [dict(p, online=now - mirror.seen < SERVER_ONLINE, seen=mirror.seen, behind=0)] if p else []
+    """The other servers as this one sees them, also those it has never reached."""
+    now, copy = time.time(), mirror.role == "copy"
+    known = {name: dict(json.loads(info), seen=seen) for name, info, seen in q("SELECT name, info, seen FROM servers") if name != NAME}
+    for name, urls in PEERS.items():
+        known.setdefault(name, dict(clean_report({"urls": urls}), seen=0))
+    boss = mirror.primary.get("name") if copy else None
+    if boss and boss != NAME:
+        i = known.setdefault(boss, dict(clean_report({}), seen=0))
+        if mirror.seen >= i["seen"]:
+            known[boss] = dict(i, **{k: v for k, v in mirror.primary.items() if v or k not in i}, seen=mirror.seen)
+    rev = max(current_rev(), mirror.leader_rev) if copy else current_rev()
     out = []
-    for name, info, seen in q("SELECT name, info, seen FROM servers ORDER BY name"):
-        i = json.loads(info)
-        if name != NAME:
-            out.append(dict(i, name=name, seen=seen, online=now - seen < SERVER_ONLINE, behind=max(0, rev - i["rev"])))
+    for name, i in sorted(known.items()):
+        told = i["seen"]  # when it last said how it is; one from before 3.2 may answer without saying
+        i["seen"] = max(told, mirror.heard_from.get(name, 0))
+        lead = name == boss  # one that went away while in charge still calls itself that
+        out.append(dict(i, name=name, role="primary" if lead else "copy", online=now - i["seen"] < SERVER_ONLINE,
+                        state="" if lead or i.get("role") == "primary" else i.get("state", ""), behind=0 if lead or not told else max(0, rev - i["rev"])))
     return out
 
 
@@ -561,6 +721,13 @@ class Mirror:
         self.checked = self.rehashed = self.witness = 0.0
         self.heard = 0  # the highest term a PC has mentioned
         self.contact = time.time()  # last sign of life from a primary
+        self.asleep, self.asleep_since, self.active = False, 0.0, time.time()  # see maybe_sleep
+        self.line, self.greeted = None, 0.0  # the connection a sleeping copy waits on; the last round of news
+        self.recheck = False  # the server being copied may no longer be the one in charge
+        self.steady = 0.0  # in sync without a break since
+        self.not_before = 0.0  # when the main server may ask for its place again
+        self.boss_lock, self.boss_lock_at, self.chosen_at = None, 0.0, 0.0  # news from the primary
+        self.heard_from, self.up, self.good_url = {}, {}, {}  # the other servers: last contact, whether up, address that works
         self.base = None  # address of the primary
         self.nudge, self.wake = threading.Event(), threading.Event()
         self.turn = threading.RLock()  # one role change at a time
@@ -570,7 +737,7 @@ class Mirror:
         return get_meta("primary_id") or (get_meta("server_id") if current_rev() else None)
 
     def health(self):
-        return {"ok": True, "version": VERSION, "rev": current_rev(), "name": NAME, "role": self.role, "term": self.term, "cluster": self.cluster()}
+        return {"ok": True, "version": VERSION, "rev": current_rev(), "name": NAME, "role": self.role, "term": self.term, "cluster": self.cluster(), "main": MAIN, "asleep": self.asleep}
 
     def all_urls(self):
         return URLS + [u for us in PEERS.values() for u in us]
@@ -579,12 +746,80 @@ class Mirror:
         return self.primary.get("name") or "the main server"
 
     # ---- talking to the others
+    # ---- sleeping
+    def touch(self):
+        """Something changes: everybody is needed."""
+        if self.role != "primary":
+            return
+        self.active = time.time()
+        if self.asleep:
+            self.rise("something changed")
+
+    def rise(self, why=""):
+        if not self.asleep:
+            return
+        look_at_held()  # those are not away just because they said nothing all night
+        now = time.time()
+        with changed:
+            self.asleep, self.asleep_since, self.active = False, 0.0, now
+            for n in PEERS:
+                if self.up.get(n):
+                    self.heard_from[n] = max(now, self.heard_from.get(n, 0))
+            changed.notify_all()  # everyone who waits hears it at once
+        if self.role == "primary" and why:
+            event("wake", NAME, why)
+        self.nudge.set()
+        self.wake.set()
+
+    def lie_down(self, unless_after=None):
+        with changed:
+            if unless_after is not None and self.active != unless_after:
+                return False  # something came in just now
+            self.asleep, self.asleep_since = True, time.time()
+            changed.notify_all()
+        return True
+
+    def hang_up(self):
+        """Ends the silent wait of a sleeping copy, because the server at the other end may be gone."""
+        line = self.line
+        if self.asleep and line:
+            try:
+                line.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def maybe_sleep(self):
+        """The server in charge sends the whole grid to sleep, once every server has everything and nothing happens."""
+        if not SLEEP_AFTER or self.asleep or self.role != "primary":
+            return
+        now, active = time.time(), self.active
+        quiet = now - active
+        if lock_info()["held"] or moving:
+            self.active = now
+            return
+        here = [s or "" for s, seen in q("SELECT status, seen FROM devices") if now - seen < 120]
+        if quiet < (SLEEP_AFTER if here else min(SLEEP_AFTER, 120)) or any(not s.startswith(("in sync", "synced")) for s in here):
+            return
+        for p in servers_report():
+            if not p["online"] or p["state"] != "in sync" or p["behind"] or not p["verified"]:
+                return
+            if p.get("main") and not (self.took_over or {}).get("chosen"):
+                return  # that one is about to take its place back
+        if self.role == "primary" and self.lie_down(active):
+            event("sleep", NAME, "everything is in sync and nothing changes")
+
     def request(self, method, path, body=None, timeout=40, base=None, size=None):
         u = urllib.parse.urlsplit(base or self.base or "")
         if not u.hostname:
             raise OSError("no server is in charge")
         c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
         try:
+            if timeout > HOLD:
+                c.timeout = 10  # to connect
+                c.connect()
+                c.sock.settimeout(timeout)
+                keep_alive(c.sock)
+                self.line = c.sock
             c.request(method, path, body, {"Authorization": "Bearer " + TOKEN, "X-Sync-Server": NAME,
                                             **({"Content-Length": str(size)} if size is not None else {})})
             return c, c.getresponse()
@@ -648,10 +883,14 @@ class Mirror:
                 self.save()
                 lock_state.update(device=None, app=None, since=0.0, seen=0.0)
             self.state, self.note, self.contact, self.witness, self.checked = "waiting", "Finding the server in charge", time.time(), 0.0, 0.0
+            self.steady, self.boss_lock = 0.0, None
+        self.active = time.time()
+        self.rise()
+        event("copy", NAME, why)
         print("stepped down:", why, flush=True)
         self.wake.set()
 
-    def promote(self, why, above=0):
+    def promote(self, why, above=0, chosen=False, lock=None):
         with self.turn:
             old = dict(self.primary)
             with dblock:
@@ -661,12 +900,20 @@ class Mirror:
                 # Terms end in digits that belong to one server, so two servers can never start the same one.
                 self.term = (max(self.term, above, self.heard) // 100 + 1) * 100 + zlib.crc32(NAME.encode()) % 97
                 self.terms = [*self.terms, [self.term, int(r[0]) if r else 0]]
-                self.role, self.took_over = "primary", {"t": time.time(), "from": old.get("name", ""), "why": why}
+                self.role, self.took_over = "primary", {"t": time.time(), "from": old.get("name", ""), "why": why, "chosen": chosen}
                 self.save()
                 if old.get("name"):  # keep showing the server that was in charge
                     db.execute("INSERT OR REPLACE INTO servers VALUES(?,?,?)",
                                (old["name"], json.dumps(dict(clean_report(old), role="copy", state="")), self.seen))
         print(f"IN CHARGE, term {self.term}: {why}", flush=True)
+        event("charge", NAME, why)
+        self.active = time.time()
+        self.hang_up()
+        self.rise()
+        if lock is None and self.boss_lock:
+            lock = dict(self.boss_lock, **{k: self.boss_lock[k] + time.time() - self.boss_lock_at for k in ("since", "seen")})
+        lock_adopt(lock)
+        self.nudge.set()  # tell the others now
         with changed:
             changed.notify_all()
 
@@ -689,26 +936,44 @@ class Mirror:
         elif quiet >= TAKEOVER and time.time() - self.witness < self.WITNESS_FOR:
             self.promote(f"{self.who()} could not be reached")
 
-    def take_charge(self, force):
+    def take_charge(self, force, why="chosen on the dashboard", chosen=True):
         """Someone asked for this server to be in charge. The old primary stops first, so nothing is missed."""
         with self.turn:
             if self.role == "primary":
                 return
             if not self.cluster():
                 raise Stop("there is nothing on this server yet")
-            found = self.look()
+            found, lock = self.look(), None
             boss = max((h for h in found.values() if h and h["role"] == "primary"), key=lambda h: h["term"], default=None)
             if boss:
                 self.base = boss["base"]
                 if boss["rev"] - current_rev() > 500:
                     raise Stop("this copy is still catching up")
                 d = self.ask("server", "POST", "/api/v1/servers/stepdown", {})
+                lock = d.get("lock") or {}
                 self.pull()
                 if current_rev() < d["rev"]:
                     raise Stop("could not get the last changes")
             elif current_rev() < self.leader_rev and not force:
                 raise Stop(f"this copy is missing {self.leader_rev - current_rev()} changes")
-            self.promote("chosen on the dashboard", max([h["term"] for h in found.values() if h] or [0]))
+            self.promote(why, max([h["term"] for h in found.values() if h] or [0]), chosen, lock)
+
+    def maybe_return(self):
+        """The main server takes its place back: once it has every change, compared its files and stayed in sync for a while."""
+        now = time.time()
+        if not MAIN or self.role != "copy" or self.state != "in sync" or not self.steady or now < self.not_before:
+            return
+        if not self.checked or current_rev() < self.leader_rev or self.primary.get("main"):
+            return
+        if self.chosen_at > started:  # somebody put the other one in charge while this server was up: respect that until it restarts
+            return
+        # A server that keeps crashing must not cause switch after switch: every return within an hour doubles the wait.
+        back = [t for t in json.loads(get_meta("returns", "[]")) if now - t < 3600]
+        if now - self.steady < min(RETURN_AFTER * 2 ** len(back), 900):
+            return
+        self.not_before = now + 60
+        self.take_charge(False, "the main server is back and has everything", False)
+        set_meta("returns", json.dumps([*back, now]))
 
     def first_look(self):
         """Before serving: has another server taken over, or does it have more than this one?"""
@@ -937,30 +1202,101 @@ class Mirror:
                 for sp, pa in q("SELECT space, path FROM files WHERE sha=? AND deleted=0", (sha,)):
                     library_set(sp, pa, sha)
 
+    def greet(self, name, urls):
+        """Swaps news with one other server, whichever of its addresses works."""
+        body = json.dumps(dict(self_report(), **news())).encode()
+        for u in sorted(urls, key=lambda u: u != self.good_url.get(name)):
+            try:
+                c, r = self.request("POST", "/api/v1/servers/hello", body, 6, u)
+                try:
+                    raw = r.read()
+                finally:
+                    c.close()
+                if r.status == 421:  # from before 3.2: only the one in charge listens
+                    self.heard_from[name], self.good_url[name] = time.time(), u
+                    q("UPDATE servers SET seen=? WHERE name=?", (time.time(), name))
+                    self.recheck = self.recheck or name == self.who()
+                    return
+                if r.status != 200:
+                    raise OSError(f"{name} answered {r.status}")
+                d = json.loads(raw)
+                if not isinstance(d, dict) or d.get("name") in (None, "", NAME):
+                    raise OSError(f"{u} is not another server")
+                if d["name"] != name:  # RELAYGRID_PEERS calls it something else; it knows its own name best
+                    global PEERS
+                    PEERS = {str(d["name"])[:40] if n == name else n: x for n, x in PEERS.items()}
+                    name = str(d["name"])[:40]
+            except (OSError, ValueError, http.client.HTTPException):
+                continue
+            self.good_url[name] = u
+            for way, n in (("down", len(body)), ("up", len(raw))):
+                count_bytes(name, way, n)
+                emit("talk", way=way, device=name, topic="server", size=n, code=200 if way == "up" else 0, news=False)
+            return self.take_news(name, d)
+
+    def take_news(self, name, d):
+        """What another server says about itself and the machines, asked for or not."""
+        now, info = time.time(), clean_report(d)
+        self.heard_from[name] = now
+        q("INSERT OR REPLACE INTO servers VALUES(?,?,?)", (name, json.dumps(info), now))
+        updates.hint(d)
+        learn(d)
+        # A copy hands on its files as well, so without this the others would go on copying a server that stepped down.
+        if self.role == "copy" and (info["role"] == "primary") != (name == self.who()):
+            self.recheck = True
+        if self.role == "copy" and info["role"] == "primary" and info["term"] >= self.term:
+            if self.primary.get("name") in (None, name) or info["term"] > self.primary.get("term", 0):
+                info["name"] = name
+                if (name, info["urls"]) != (self.primary.get("name"), self.primary.get("urls")):
+                    set_meta("primary_info", json.dumps(info))
+                self.primary, self.seen = info, now
+                self.boss_lock, self.boss_lock_at = d.get("lock") if isinstance(d.get("lock"), dict) and is_age(d["lock"].get("since")) and is_age(
+                    d["lock"].get("seen")) else None, now
+                self.chosen_at = now - d["chosen_ago"] if is_age(d.get("chosen_ago")) else 0.0
+        self.notice()
+
+    def notice(self):
+        """Writes down when another server goes away or comes back."""
+        now = time.time()
+        if self.asleep:
+            return  # silence means nothing now
+        for name in list(PEERS):
+            up = now - self.heard_from.get(name, 0) < SERVER_ONLINE
+            if name not in self.up and not up and now - started < SERVER_ONLINE:
+                continue  # only just started: give it a moment
+            if self.up.get(name, True) != up:
+                event("up" if up else "down", name, "answers again" if up else "stopped answering")
+            self.up[name] = up
+
+    def greet_all(self, wait=20):
+        self.greeted = time.time()
+        ts = [threading.Thread(target=self.greet, args=x, daemon=True) for x in PEERS.items()]
+        [t.start() for t in ts]
+        end = time.time() + wait
+        [t.join(max(0, end - time.time())) for t in ts]
+
     def hello(self):
         while True:
-            if self.role == "copy" and self.base:
-                try:
-                    d = self.ask("server", "POST", "/api/v1/servers/hello", self_report(), 10)
-                    info = dict(clean_report(d), name=str(d.get("name") or "")[:64])
-                    self.seen = time.time()
-                    if (info["name"], info["urls"]) != (self.primary.get("name"), self.primary.get("urls")):
-                        set_meta("primary_info", json.dumps(info))
-                    self.primary = info
-                except Exception as e:
-                    print("hello:", e, flush=True)
-            self.nudge.wait(15)
+            try:
+                if not self.asleep:
+                    self.greet_all()
+                    self.notice()
+                    self.maybe_sleep()
+            except Exception as e:
+                print("hello:", e, flush=True)
+            self.nudge.wait(None if self.asleep else GREET_EVERY)
             self.nudge.clear()
 
     def copy_once(self):
-        if not self.base or time.time() - self.contact > 10:
+        if not self.base or self.recheck or time.time() - self.contact > 10:
+            self.recheck = False
             found = self.look()
             boss = max(((h["term"], n) for n, h in found.items() if h and h["role"] == "primary" and h["term"] >= self.term), default=None)
             if not boss:
                 # a server from before roles existed can only be the primary
                 old = next((n for n, h in found.items() if h and h["role"] == "unknown"), None)
                 if not old:
-                    self.base = None
+                    self.base, self.steady = None, 0.0
                     self.state, self.note = "waiting", f"{self.who()} can't be reached"
                     self.maybe_take_over(found)
                     time.sleep(2)
@@ -984,32 +1320,49 @@ class Mirror:
             self.state, self.note = "in sync", ""
             _stats["t"] = 0  # count the stored files again
             self.nudge.set()
-        self.ask("wait", "GET", f"/api/v1/wait?since={current_rev()}&timeout=25")
+        self.steady = self.steady or time.time()
+        self.maybe_return()
+        if self.role == "copy":
+            # the main server on its way back to its place stays awake until it has it
+            returning = MAIN and not self.primary.get("main") and self.chosen_at <= started
+            if returning:
+                self.rise()
+            deep, rev = self.asleep, current_rev()
+            d = self.ask("wait", "GET", f"/api/v1/wait?since={rev}{'' if returning else f'&asleep={int(deep)}'}&timeout={HOLD if deep else 5 if MAIN else 25}", timeout=HOLD + 60 if deep else 40)
+            if self.role == "copy" and isinstance(d, dict) and not returning:
+                if d.get("sleep") is not True or d.get("rev") != rev:
+                    self.rise()
+                elif not self.asleep:
+                    self.lie_down()
 
     def run(self):
         delay = 1
         while True:
             try:
                 if self.role == "primary":
-                    self.wake.wait(10 if PEERS else 60)
+                    self.wake.wait(None if self.asleep else 10 if PEERS else 60)
                     self.wake.clear()
-                    if PEERS and self.role == "primary":
+                    if PEERS and self.role == "primary" and not self.asleep:
                         self.watch()
                     continue
                 self.copy_once()
                 delay = 1
             except Stop as e:
+                self.rise()
                 if self.role == "copy":
                     self.state, self.note = "stopped", str(e)
                     print("STOPPED copying, nothing here was changed:", e, flush=True)
                     self.nudge.set()
-                    self.base = None
+                    self.base, self.steady = None, 0.0
                     time.sleep(30)
             except Exception as e:
+                if self.asleep and self.role == "copy":
+                    self.contact = time.time()  # only now is it known to be away
+                    self.rise()
                 if self.role == "copy":
                     self.state, self.note = "waiting", str(e)[:200]
                     print("copying paused:", e, flush=True)
-                    self.base = None
+                    self.base, self.steady = None, 0.0
                     time.sleep(delay)
                     delay = min(delay * 2, 10)
 
@@ -1020,6 +1373,144 @@ class Mirror:
 
 
 mirror = Mirror()
+
+
+class Updates:
+    """Keeps this server up to date by itself: copies first, the server in charge last, and never while a program is in use."""
+    GRACE = min(3600, UPDATE_EVERY * 10)  # how long the server in charge waits for the copies
+    STAY = min(60, UPDATE_EVERY * 2)  # a version that ran this long is good
+
+    def __init__(self):
+        self.offer, self.checked, self.found, self.wake = "", 0.0, 0.0, threading.Event()
+
+    def hint(self, d):
+        """Another server runs or knows a newer version: look now, and not in some hours."""
+        news = max(ver(d.get("version")), ver(d.get("offer")))
+        if UPDATE and news > max(ver(VERSION), ver(self.offer)) and time.time() - self.checked > min(600, UPDATE_EVERY):
+            self.wake.set()
+
+    def get(self, name, limit=5 << 20):
+        with urllib.request.urlopen(urllib.request.Request(f"{UPDATE}/{name}", headers={"User-Agent": "RelayGrid"}), timeout=30) as r:
+            u = urllib.parse.urlsplit(r.url)
+            if u.scheme != "https" and u.hostname != "127.0.0.1":
+                raise ValueError("updates only come over https")
+            b = r.read(limit + 1)
+        if len(b) > limit:
+            raise ValueError(name + " is too large")
+        return b
+
+    def look(self):
+        self.checked = time.time()
+        d = json.loads(self.get("server.json", 1 << 16))
+        v = str(d.get("version"))
+        if ver(v) <= ver(VERSION) or v in update_state()["bad"]:
+            self.offer = ""
+            return
+        if v == self.offer:
+            return  # here already, and waiting for its turn
+        folder = os.path.join(UPDATES, v)
+        os.makedirs(folder, exist_ok=True)
+        for name in ("app.py", "dashboard.html"):
+            b = self.get(name)
+            if hashlib.sha256(b).hexdigest() != d["files"][name]:
+                raise ValueError(f"{name} of {v} is damaged")
+            with open(os.path.join(folder, name), "wb") as f:
+                f.write(b)
+        why = self.trial(v, folder)
+        if why:
+            update_state(bad=[*update_state()["bad"], v][-20:])
+            event("update", NAME, f"version {v} was not installed: {why}")
+            print(f"version {v} was not installed: {why}", flush=True)
+            return
+        self.offer, self.found = v, time.time()
+        mirror.touch()  # the others have to hear of it
+        mirror.nudge.set()
+
+    def trial(self, v, folder):
+        """Starts the new version beside this one, on a copy of the database. Returns what is wrong with it."""
+        import socket as so
+        tmp = os.path.join(DATA, "tmp", "trial-" + uuid.uuid4().hex)
+        os.makedirs(tmp)
+        try:
+            b = sqlite3.connect(os.path.join(tmp, "manifest.db"))
+            with dblock:
+                db.backup(b)
+            b.close()
+            shutil.copy(os.path.join(tmp, "manifest.db"), os.path.join(UPDATES, "manifest-before.db"))
+            with so.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            e = {k: x for k, x in os.environ.items() if not k.startswith(("RELAYGRID_", "GTA6SYNC_"))}
+            e.update(RELAYGRID_DATA=tmp, RELAYGRID_PORT=str(port), RELAYGRID_TOKEN=uuid.uuid4().hex, RELAYGRID_NAME="trial")
+            p = subprocess.Popen([sys.executable, "-B", os.path.join(folder, "app.py")], env=e, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                for _ in range(60):
+                    time.sleep(.5)
+                    if p.poll() is not None:
+                        return "it doesn't start"
+                    try:
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                        c.request("GET", "/api/v1/health")
+                        said = json.loads(c.getresponse().read()).get("version")
+                        c.close()
+                        return "" if said == v else f"it calls itself {said}"
+                    except (OSError, ValueError, http.client.HTTPException):
+                        pass
+                return "it doesn't answer"
+            finally:
+                p.kill()
+                p.wait()
+        finally:
+            rm_tree(tmp)
+
+    def may_install(self):
+        if lock_info()["held"] or moving:
+            return False
+        if mirror.role == "copy":
+            return mirror.state == "in sync"
+        behind = [p for p in servers_report() if p["online"] and ver(p["version"]) < ver(self.offer)]
+        return not behind or time.time() - self.found > self.GRACE
+
+    def install(self):
+        update_state(next=self.offer, tries=0, **{"from": VERSION})
+        print(f"updating from {VERSION} to {self.offer}", flush=True)
+        with dblock:  # nothing is being written now, and nothing will be
+            base = os.environ.pop("RELAYGRID_BOOT", None) or os.path.abspath(__file__)
+            sys.stdout.flush()
+            if os.name == "nt":
+                os._exit(3)  # whatever keeps the server running starts it again
+            os.execv(sys.executable, [sys.executable, base])
+
+    def run(self):
+        s = update_state()
+        if s["next"] == VERSION:
+            time.sleep(self.STAY)
+            old = [s["good"]] if s["good"] and s["good"] != VERSION else []
+            update_state(good=VERSION, next="", tries=0)
+            event("update", NAME, f"updated itself from {s['from']} to {VERSION}")
+            for d in os.listdir(UPDATES):  # keep this one and the one before
+                if ver(d) != (0, 0, 0) and d not in [VERSION, *old]:
+                    rm_tree(os.path.join(UPDATES, d))
+        else:
+            time.sleep(self.STAY)
+        while True:
+            try:
+                if not self.offer or time.time() - self.checked > UPDATE_EVERY:
+                    self.look()
+                if self.offer and self.may_install():
+                    self.install()
+            except Exception as e:
+                print("looking for updates:", e, flush=True)
+            self.wake.wait(min(15, UPDATE_EVERY) if self.offer else UPDATE_EVERY)
+            self.wake.clear()
+
+    def start(self):
+        if UPDATE:
+            os.makedirs(UPDATES, exist_ok=True)
+            threading.Thread(target=self.run, daemon=True).start()
+
+
+updates = Updates()
 READ_ONLY = {"error": "this server is a copy and is not in charge"}
 NOT_IN_CHARGE = 421
 
@@ -1032,11 +1523,19 @@ def lock_info_unlocked():
 
 
 def lock_info():
+    if mirror.role == "copy":  # what the server in charge said last
+        b, ago = mirror.boss_lock, time.time() - mirror.boss_lock_at
+        held = bool(b) and b["seen"] + ago < LOCK_TTL
+        return {"held": held, "device": str(b.get("device"))[:64] if held else None, "app": str(b.get("app") or "")[:60] or None if held else None,
+                "since": mirror.boss_lock_at - b["since"] if held else 0, "seen": mirror.boss_lock_at - b["seen"] if held else 0, "ttl": LOCK_TTL}
     with dblock:
         return lock_info_unlocked()
 
 
 def overview():
+    if mirror.asleep and time.time() - mirror.greeted > min(10, GREET_EVERY):  # somebody looks: ask around once, without waking anyone
+        look_at_held()
+        mirror.greet_all(3)
     now = time.time()
     devices = [dict(name=r[0], version=r[1], status=r[2], seen=r[3], addr=r[4], online=now - r[3] < 120)
                for r in q("SELECT name, version, status, seen, addr FROM devices ORDER BY name")]
@@ -1077,7 +1576,10 @@ def overview():
     return {"version": VERSION, "rev": current_rev(), "now": now, "uptime": now - started, "lock": lock_info(),
             "devices": devices, "launchers": launchers, "activity": {"start": start, "hours": 48, "series": act},
             "recent": recent, "storage": storage_stats(), "traffic": traffic_report(), "host": host_report(), "servers": servers_report(),
-            "server": dict(name=NAME, role=mirror.role, urls=URLS, term=mirror.term, took_over=mirror.took_over, rescued=mirror.rescued,
+            "events": [dict(t=r[0], kind=r[1], server=r[2], text=r[3]) for r in q("SELECT t, kind, server, text FROM events ORDER BY id DESC LIMIT 40")],
+            "update": {"on": bool(UPDATE), "checked": updates.checked, "offer": updates.offer},
+            "sleep": {"asleep": mirror.asleep, "since": mirror.asleep_since, "after": SLEEP_AFTER},
+            "server": dict(name=NAME, role=mirror.role, urls=URLS, term=mirror.term, main=MAIN, took_over=mirror.took_over, rescued=mirror.rescued,
                            **(dict(state=mirror.state, note=mirror.note, verified=mirror.verified) if mirror.role == "copy" else {}))}
 
 
@@ -1120,7 +1622,7 @@ class Handler(BaseHTTPRequestHandler):
     news = False  # whether a waiting machine is being told about a change
 
     def log_message(self, fmt, *args):
-        if not self.path.startswith(("/api/v1/wait", "/api/v1/overview", "/api/v1/replica", "/api/v1/servers/hello")):
+        if not self.path.startswith(("/api/v1/health", "/api/v1/wait", "/api/v1/overview", "/api/v1/replica", "/api/v1/servers/hello")):
             print("%s %s" % (self.address_string(), fmt % args), flush=True)
 
     def send(self, code, body=b"", ctype="application/json", headers=None):
@@ -1301,13 +1803,25 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(5)  # older sync apps ask again at once
                 return self.send(NOT_IN_CHARGE, READ_ONLY)
             since = int(qs.get("since", ["0"])[0])
-            timeout = min(float(qs.get("timeout", ["25"])[0]), 55)
-            end = time.time() + timeout
-            with changed:
-                while current_rev() <= since and time.time() < end:
-                    changed.wait(max(0.1, end - time.time()))
+            # asleep=0 or 1: who asks can sleep, and does or doesn't. The answer comes when the grid changes to the other.
+            state = {"0": False, "1": True}.get(qs.get("asleep", [""])[0])
+            deep = state is True and mirror.asleep
+            end = time.time() + min(float(qs.get("timeout", ["25"])[0]), HOLD if deep else 55)
+            if deep:
+                keep_alive(self.connection)
+                server = bool(self.headers.get("X-Sync-Server"))
+                with held_lock:
+                    held[id(self)] = (server, self.machine() if server else qs.get("device", [""])[0][:64], self.connection)
+            try:
+                with changed:
+                    while current_rev() <= since and time.time() < end and state in (None, mirror.asleep):
+                        changed.wait(max(0.1, end - time.time()))
+            finally:
+                if deep:
+                    with held_lock:
+                        held.pop(id(self), None)
             self.news = current_rev() > since
-            return self.send(200, {"rev": current_rev(), "lock": lock_info()})
+            return self.send(200, {"rev": current_rev(), "lock": lock_info(), "sleep": mirror.asleep})
 
         if path == "/api/v1/lock":
             return self.send(200, lock_info())
@@ -1338,6 +1852,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True  # the upload is not read
             return self.send(NOT_IN_CHARGE, READ_ONLY)
         m = re.match(r"^/api/v1/blobs/([0-9a-f]{64})$", path)
+        mirror.touch()
         if not m:
             return self.send(404, {"error": "not found"})
         sha = m.group(1)
@@ -1414,19 +1929,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/servers/stepdown":
             if not self.headers.get("X-Sync-Server") or mirror.role != "primary":
                 return self.send(NOT_IN_CHARGE, READ_ONLY)
+            lock = lock_share()
             mirror.step_down(f"{self.machine()} is taking over")
-            return self.send(200, {"ok": True, "rev": current_rev(), "term": mirror.term})
+            return self.send(200, {"ok": True, "rev": current_rev(), "term": mirror.term, "lock": lock})
+        if path == "/api/v1/servers/hello":  # every server listens, in charge or not
+            name = self.machine()
+            if not name or not self.headers.get("X-Sync-Server"):
+                return self.send(400, {"error": "which server is this?"})
+            if name != NAME:
+                mirror.take_news(name, body)
+            return self.send(200, dict(self_report(), **news()))
         if mirror.role != "primary":
             if path == "/api/v1/devices/heartbeat" and body.get("device"):
                 mirror.witness = time.time()  # this PC could not reach the primary either
+                mirror.hang_up()
             return self.send(NOT_IN_CHARGE, READ_ONLY)
-
-        if path == "/api/v1/servers/hello":
-            name = self.machine()
-            if not name or not isinstance(body, dict):
-                return self.send(400, {"error": "which server is this?"})
-            q("INSERT OR REPLACE INTO servers VALUES(?,?,?)", (name, json.dumps(clean_report(body)), time.time()))
-            return self.send(200, self_report())
 
         m = re.match(r"^/api/v1/spaces/([^/]+)/(commit|restore)$", path)
         if m:
@@ -1462,6 +1979,8 @@ class Handler(BaseHTTPRequestHandler):
             dev = str(body.get("device", ""))[:64]
             action = body.get("action", "acquire")
             now = time.time()
+            if action != "release":
+                mirror.touch()
             with dblock:
                 held = lock_state["device"] and now - lock_state["seen"] < LOCK_TTL
                 if action == "release":
@@ -1516,6 +2035,7 @@ if __name__ == "__main__":
     threading.Thread(target=housekeeping, daemon=True).start()
     mirror.start()
     srv = Server(("0.0.0.0", PORT), Handler)
+    updates.start()
     srv.daemon_threads = True
     print(f"RelayGrid server {VERSION} on :{PORT}, data in {DATA}", flush=True)
-    srv.serve_forever()
+    srv.serve_forever(3600)  # how often it looks whether to stop, which it never does; requests are answered at once

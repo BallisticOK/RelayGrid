@@ -60,4 +60,5 @@ Keep the old stored `term` and `rev` until a pass finishes with nothing left wai
 
 Send the highest term you have seen as `X-Sync-Term`. A server with a lower term that thinks it is in charge then steps down.
 
-When no server is in charge, send a heartbeat to each copy. That is what lets one take over.
+When no server is in charge, send a heartbeat to each copy. That is what lets one take over. Try again within a few seconds at first,
+then at least every 15, and at once when `/health` shows a server in charge.

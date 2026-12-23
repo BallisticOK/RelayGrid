@@ -35,3 +35,15 @@ Browse, search (Ctrl+K), sort, and download a folder as .zip. Click a file for i
 ## Activity and Storage
 
 Recent changes with the machine that made them, and which folders use the space.
+
+## The dashboard on your own machine
+
+The sync app serves the same dashboard itself, at `http://127.0.0.1:8791`. On Windows choose **Open dashboard** in the tray menu;
+elsewhere `relaygrid.py dashboard` prints the link. It shows the grid as that machine sees it:
+
+- which servers it can reach, and how fast they answer,
+- a log of servers that went away, came back or took charge,
+- the last known state when no server answers at all. It fills in again by itself.
+
+It listens only on the machine itself and needs a key, which the link contains. The sync token never reaches the browser.
+Nothing can be uploaded through it; restoring a version and putting a server in charge work as usual.

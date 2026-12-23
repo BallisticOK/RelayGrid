@@ -13,6 +13,8 @@
 - **No encryption at rest.** Files are stored as they are.
 - **No user accounts, and no limit on login attempts** beyond a one-second delay. This is why the token must be long.
 - **Machines trust each other.** A machine with the token can change or delete any file. Old versions are your way back.
+- **`RELAYGRID_UPDATE` trusts the publisher.** Whoever can publish a release there can run programs in your server's container. It is off by default.
+- **`update` runs what it finds.** With this setting on, whoever can write to that synced file can run programs on your machines.
 
 ## Recommended set-ups
 
@@ -37,7 +39,7 @@ location / {
     proxy_set_header X-Forwarded-Proto $scheme;   # marks the cookie as Secure
     proxy_buffering off;
     proxy_request_buffering off;
-    proxy_read_timeout 120s;
+    proxy_read_timeout 7h;    # a sleeping machine waits on one silent connection
     client_max_body_size 0;
 }
 ```

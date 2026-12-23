@@ -60,7 +60,7 @@ Only the server in charge answers these; a copy says `421`. See [the protocol](p
 | Request | What it does |
 |---|---|
 | `POST /servers/promote` | Puts this server in charge |
-| `POST /servers/hello`, `POST /servers/stepdown`, `GET /replica`, `GET /replica/digest` | Used between servers. Not stable; don't build on them. |
+| `POST /servers/hello` (also answered by a copy), `POST /servers/stepdown`, `GET /replica`, `GET /replica/digest` | Used between servers. Not stable; don't build on them. |
 
 ## Live events
 

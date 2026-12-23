@@ -41,6 +41,15 @@ It is a windowed program, so from a command prompt use `start /wait` to wait for
 
 Run `clients\windows\build.cmd`. It uses the C# compiler that is part of Windows, so there is nothing to install.
 
+## Updates
+
+Set `update` in `config.json`, or in a profile, to the path of a `RelayGrid.exe` inside a synced folder. Put a newer version there
+on one machine, and every machine updates itself once the file has arrived. It waits while a watched program runs, and tries the
+new version first. If the new Windows app doesn't stay up, the old one comes back by itself. Your settings are kept.
+
+Anyone who can change that file can run programs on your machines, so only use a folder that you alone write to.
+The Python client does the same with a `relaygrid.py`, and takes the `dashboard.py` beside it along.
+
 ## Python client
 
 ```sh
@@ -49,6 +58,7 @@ python3 relaygrid.py setup --space notes=~/notes      # add another folder later
 python3 relaygrid.py run                              # keep syncing
 python3 relaygrid.py sync                             # once
 python3 relaygrid.py status
+python3 relaygrid.py dashboard                        # link to the dashboard on this machine
 python3 relaygrid.py lock acquire --app "My Game"
 ```
 

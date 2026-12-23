@@ -2,7 +2,7 @@
 
     python -m unittest discover -s tests -v
 """
-import hashlib, http.client, json, os, socket, subprocess, sys, tempfile, time, unittest
+import functools, hashlib, http.client, http.server, json, os, socket, subprocess, sys, tempfile, threading, time, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOKEN = "test-token"
@@ -25,7 +25,7 @@ class Grid(unittest.TestCase):
         self.tmp.cleanup()
 
     # -- servers
-    def start(self, *names, first=None, **extra):
+    def start(self, *names, first=None, wait=True, **extra):
         for n in names:
             self.ports.setdefault(n, free_port())
         for n in names:
@@ -36,7 +36,7 @@ class Grid(unittest.TestCase):
                 env["RELAYGRID_PRIMARY"] = self.url(first)
             with open(os.path.join(self.dir, n + ".log"), "a") as out:
                 self.procs[n] = subprocess.Popen([sys.executable, "-B", os.path.join(ROOT, "server", "app.py")], env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
-        for n in names:
+        for n in names if wait else ():
             self.until(lambda: self.health(n), f"{n} starts")
 
     def stop(self, n):
@@ -89,6 +89,9 @@ class Grid(unittest.TestCase):
                            "spaces": {"files": {"path": folder, "ignore": settings.get("ignore", [])}}, "apps": settings.get("apps", [])}, f)
         return subprocess.run([sys.executable, "-B", os.path.join(ROOT, "clients", "python", "relaygrid.py"), *(args or ("sync",))],
                               env={**os.environ, "RELAYGRID_HOME": home}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+    def agent_command(self):
+        return [sys.executable, "-B", os.path.join(ROOT, "clients", "python", "relaygrid.py"), "run"]
 
     def sync(self, *names):
         for n in names:
@@ -179,6 +182,38 @@ class Grid(unittest.TestCase):
         self.client("b", apps=[{"name": "My Game", "processes": ["surely-not-running"]}])
         self.assertEqual(self.read("b", "save.dat"), "2")
 
+    def test_pause_syncs_nothing_until_the_program_closes(self):
+        self.start("one")
+        self.write("a", "save.dat", "1")
+        self.sync("a", "b")
+        me = os.path.basename(os.path.realpath(sys.executable))
+        game = {"name": "My Game", "processes": [me, "python", "python3", os.path.basename(sys.executable)], "pause": True}
+        cfg = os.path.join(self.dir, "a", "home", "config.json")
+
+        def agent(app):
+            with open(cfg) as f:
+                c = json.load(f)
+            with open(cfg, "w") as f:
+                json.dump({**c, "apps": [app]}, f)
+            self.procs["agent"] = subprocess.Popen(self.agent_command(), env={**os.environ, "RELAYGRID_HOME": os.path.dirname(cfg)},
+                                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        agent(game)
+        self.until(lambda: self.get("one", "/api/v1/lock")["device"] == "a", "the program is noticed")
+        rev = self.get("one", "/api/v1/health")["rev"]
+        self.write("a", "save.dat", "2")
+        self.write("a", "new.dat", "n")
+        self.write("b", "other.dat", "from b")
+        self.sync("b")
+        time.sleep(9)
+        self.assertEqual(self.get("one", "/api/v1/health")["rev"], rev + 1)  # only b's file
+        self.assertIsNone(self.read("a", "other.dat"))
+        self.stop("agent")
+        agent({**game, "processes": ["surely-not-running"]})
+        self.until(lambda: self.read("a", "other.dat") == "from b" and self.get("one", "/api/v1/health")["rev"] == rev + 3, "everything syncs afterwards")
+        self.stop("agent")
+        self.sync("b")
+        self.assertEqual((self.read("b", "save.dat"), self.read("b", "new.dat")), ("2", "n"))
+
     def test_token_and_paths(self):
         self.start("one")
         for method, path in (("GET", "/api/v1/overview"), ("GET", "/api/v1/spaces/files/manifest"), ("POST", "/api/v1/lock"), ("POST", "/api/v1/servers/promote"), ("GET", "/api/v1/replica")):
@@ -235,6 +270,254 @@ class Grid(unittest.TestCase):
         self.assertEqual(self.req("one", "POST", "/api/v1/servers/promote", {})[0], 200)
         self.until(lambda: [self.health(n)["role"] for n in ("one", "two", "three")] == ["primary", "copy", "copy"], "put back in charge")
         self.sync("a", "b")
+
+    def test_main_server_takes_charge_again(self):
+        names, quick = ("one", "two", "three"), dict(RELAYGRID_GREET_EVERY="1", RELAYGRID_RETURN_AFTER="1")
+        for n in names:
+            self.ports[n] = free_port()
+        self.start("one", RELAYGRID_MAIN="1", **quick)
+        self.start("two", "three", first="one", **quick)
+        self.write("a", "save.dat", "v1")
+        self.sync("a")
+        self.until(lambda: self.same(*names), "all three match")
+        seen = lambda n: {p["name"]: p["online"] for p in self.get(n, "/api/v1/overview")["servers"]}
+        for n in names:  # every server shows every other one and the machine, not only the one in charge
+            self.until(lambda: seen(n) == {o: True for o in names if o != n}, f"{n} sees the others")
+            self.until(lambda: [d["name"] for d in self.get(n, "/api/v1/overview")["devices"] if d["online"]] == ["a"], f"{n} knows the machine")
+        self.stop("one")
+        role = lambda n: self.health(n)["role"]
+        self.until(lambda: self.client("a") and "primary" in (role("two"), role("three")), "a copy takes over")
+        self.write("a", "save.dat", "v2", 5)
+        self.until(lambda: self.client("a").returncode == 0, "the client follows")
+        self.assertEqual(self.client("a", "lock", "acquire", "--app", "My Game").returncode, 0)
+        for n in ("two", "three"):
+            self.until(lambda: self.get(n, "/api/v1/lock")["app"] == "My Game", f"{n} knows who is playing")
+            self.until(lambda: seen(n)["one"] is False, f"{n} notices that one is gone")
+        # it comes back with an old file, fetches the new one, and only then takes charge
+        self.start("one", RELAYGRID_MAIN="1", **quick)
+        self.assertEqual(role("one"), "copy")
+        self.until(lambda: [role(n) for n in names] == ["primary", "copy", "copy"], "the main server is in charge again")
+        self.until(lambda: self.same(*names), "all three match again")
+        self.assertEqual([v["size"] for v in self.get("one", "/api/v1/spaces/files/history?path=save.dat")], [2, 2])
+        lock = self.get("one", "/api/v1/lock")
+        self.assertEqual((lock["device"], lock["app"]), ("a", "My Game"))
+        self.sync("a", "b")
+        self.assertEqual(self.read("b", "save.dat"), "v2")
+        kinds = {(e["kind"], e["server"]) for e in self.get("two", "/api/v1/overview")["events"]}
+        self.assertLessEqual({("down", "one"), ("up", "one")}, kinds)
+        # a choice made by hand stands, until the main server restarts
+        self.assertEqual(self.req("two", "POST", "/api/v1/servers/promote", {})[0], 200)
+        time.sleep(5)
+        self.assertEqual([role(n) for n in names], ["copy", "primary", "copy"])
+        self.stop("one")
+        self.start("one", RELAYGRID_MAIN="1", **quick)
+        self.until(lambda: [role(n) for n in names] == ["primary", "copy", "copy"], "back after a restart")
+
+    def test_dashboard_on_the_machine_itself(self):
+        quick = dict(RELAYGRID_GREET_EVERY="1", RELAYGRID_RETURN_AFTER="1")
+        self.ports = {"one": free_port(), "two": free_port()}
+        self.start("one", RELAYGRID_MAIN="1", **quick)
+        self.start("two", first="one", **quick)
+        self.write("a", "save.dat", "v1")
+        self.sync("a")
+        self.until(lambda: self.same("one", "two"), "both match")
+        home = os.path.join(self.dir, "a", "home")
+        with open(os.path.join(home, "config.json")) as f:
+            c = json.load(f)
+        port = free_port()
+        with open(os.path.join(home, "config.json"), "w") as f:
+            json.dump(dict(c, dashboard=port), f)
+        exe = os.environ.get("RELAYGRID_TEST_AGENT")  # to try the Windows app instead: the path of a RelayGrid.exe
+        self.procs["agent"] = subprocess.Popen([exe, "--agent"] if exe else self.agent_command(), env={**os.environ, "RELAYGRID_HOME": home},
+                                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.until(lambda: os.path.exists(os.path.join(home, "state", "dashboard-port.txt")), "the page is there")
+        key = hashlib.sha256(("relaygrid-local:" + TOKEN).encode()).hexdigest()[:40]
+
+        def ask(method, path, body=None, **headers):
+            k = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+            try:
+                k.request(method, path, body, headers)
+                r = k.getresponse()
+                return r.status, r.read(), dict(r.getheaders())
+            finally:
+                k.close()
+        mine = {"Cookie": "relaygrid_local=" + key}
+        view = lambda: json.loads(ask("GET", "/api/v1/overview", **mine)[1])
+        # nobody else gets in
+        self.assertEqual(ask("GET", "/api/v1/overview")[0], 401)
+        self.assertEqual(ask("GET", "/api/v1/overview", Cookie="relaygrid_local=wrong")[0], 401)
+        self.assertEqual(ask("GET", "/api/v1/overview", Host="evil.example:%d" % port, **mine)[0], 403)
+        self.assertEqual(ask("POST", "/api/v1/servers/promote", "{}", Origin="http://evil.example", **mine)[0], 403)
+        self.assertEqual(ask("POST", "/api/v1/spaces/files/commit", "{}", **mine)[0], 404)
+        self.assertEqual(ask("POST", "/api/v1/login", '{"token": "wrong"}')[0], 401)
+        self.assertIn(key, ask("POST", "/api/v1/login", json.dumps({"token": TOKEN}))[2]["Set-Cookie"])
+        st, page, _ = ask("GET", "/")
+        self.assertTrue(st == 200 and b"RelayGrid" in page and TOKEN.encode() not in page)
+        # it follows the grid through every kind of trouble
+        self.until(lambda: view()["server"]["name"] == "one" and [p["pc"]["up"] for p in view()["servers"]] == [True], "both servers seen")
+        self.assertEqual(json.loads(ask("GET", "/api/v1/spaces/files/history?path=save.dat", **mine)[1])[0]["size"], 2)
+        self.stop("one")
+        self.until(lambda: view()["server"]["name"] == "two" and view()["server"]["role"] == "primary", "the copy that took over is shown")
+        self.until(lambda: {p["name"]: p["online"] for p in view()["servers"]} == {"one": False}, "and the lost one is shown as offline")
+        self.write("a", "save.dat", "v2", 5)
+        self.until(lambda: [v["size"] for v in self.get("two", "/api/v1/spaces/files/history?path=save.dat")] == [2, 2], "the agent moved over by itself")
+        self.stop("two")
+        self.until(lambda: view()["server"]["offline"] and "down" == view()["events"][0]["kind"], "nothing is left")
+        d = view()
+        self.assertEqual((d["local"]["live"], [m["online"] for m in d["devices"]], [p["online"] for p in d["servers"]]), (False, [True], [False]))
+        self.assertEqual(sum(f["files"] for g in d["launchers"] for f in g["folders"]), 1)  # the last known state
+        self.assertEqual(ask("GET", "/api/v1/browse?launcher=files", **mine)[0], 503)
+        self.start("two", first="one", **quick)
+        self.start("one", RELAYGRID_MAIN="1", **quick)
+        self.until(lambda: view()["server"]["name"] == "one" and view()["local"]["syncing"], "the main server is back")
+        self.assertLessEqual({("down", "one"), ("charge", "two"), ("down", "two"), ("up", "one")}, {(e["kind"], e["server"]) for e in view()["events"]})
+        self.write("a", "save.dat", "v3!", 5)
+        self.until(lambda: self.get("one", "/api/v1/spaces/files/history?path=save.dat")[0]["size"] == 3, "and syncs again")
+
+    def test_client_updates_itself(self):
+        self.start("one")
+        self.write("a", "x.txt", "x")
+        self.sync("a")
+        code, new, home = os.path.join(self.dir, "code"), os.path.join(self.dir, "new"), os.path.join(self.dir, "a", "home")
+        src = os.path.join(ROOT, "clients", "python")
+        for d in (code, new):
+            os.makedirs(d)
+            for n in ("relaygrid.py", "dashboard.py"):
+                with open(os.path.join(src, n), encoding="utf-8") as f, open(os.path.join(d, n), "w", encoding="utf-8") as g:
+                    g.write(f.read())
+        main = os.path.join(new, "relaygrid.py")
+        with open(main, encoding="utf-8") as f:
+            text = f.read()
+        old = next(l for l in text.splitlines() if l.startswith("VERSION = "))
+
+        def offer(version, extra=""):
+            with open(main + "~", "w", encoding="utf-8") as f:
+                f.write(text.replace(old, f'VERSION = "{version}"' + extra))
+            os.replace(main + "~", main)
+        with open(os.path.join(home, "config.json")) as f:
+            c = json.load(f)
+        with open(os.path.join(home, "config.json"), "w") as f:
+            json.dump(dict(c, update=main, dashboard=0), f)
+        offer("90.0.0", "\nraise SystemExit('broken')")
+        with open(os.path.join(self.dir, "agent.log"), "w") as out:
+            self.procs["agent"] = subprocess.Popen([sys.executable, "-B", os.path.join(code, "relaygrid.py"), "run"], env={**os.environ, "RELAYGRID_HOME": home},
+                                                   stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+        log = lambda: open(os.path.join(self.dir, "agent.log")).read()
+        self.until(lambda: "this one stays" in log(), "a broken version is refused")
+        offer("91.0.0", "\nif 'run' in sys.argv: raise SystemExit('ended by the test')")  # passes the check, says so, and ends
+        self.until(lambda: "to 91.0.0" in log() and "ended by the test" in log(), "a good one takes over")
+        with open(os.path.join(code, "relaygrid.py"), encoding="utf-8") as f:
+            self.assertIn('VERSION = "91.0.0"', f.read())
+        self.assertTrue(os.path.exists(os.path.join(code, "relaygrid.py.old")))
+
+    def test_sleeps_until_something_changes(self):
+        exe = os.environ.get("RELAYGRID_TEST_AGENT")
+        self.start("one", first="one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_GREET_EVERY="1", RELAYGRID_MAIN="1", RELAYGRID_RETURN_AFTER="1")
+        self.start("two", "three", first="one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_GREET_EVERY="1")
+        self.stop("one")  # again, now that it can know the others
+        self.start("one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_GREET_EVERY="1", RELAYGRID_MAIN="1", RELAYGRID_RETURN_AFTER="1")
+        self.write("a", "x.txt", "1")
+        self.sync("a", "b")
+        for n in "ab":
+            home = os.path.join(self.dir, n, "home")
+            with open(os.path.join(home, "config.json")) as f:
+                c = json.load(f)
+            with open(os.path.join(home, "config.json"), "w") as f:
+                json.dump(dict(c, servers=[self.url(s) for s in self.ports], dashboard=0), f)
+            with open(os.path.join(self.dir, f"agent-{n}.log"), "w") as out:
+                self.procs["agent-" + n] = subprocess.Popen([exe, "--agent"] if exe else self.agent_command(), env={**os.environ, "RELAYGRID_HOME": home}, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+
+        def log(n):
+            with open(os.path.join(self.dir, n, "home", "relaygrid.log") if exe else os.path.join(self.dir, f"agent-{n}.log"), encoding="utf-8") as f:
+                return f.read()
+        asleep = lambda *names: all(self.health(n)["asleep"] for n in names)
+        apps = lambda: all(log(n).count("sleeping until") == log(n).count("awake again") + 1 for n in "ab")
+        self.until(lambda: asleep("one", "two", "three") and apps(), "everything sleeps")
+        since = self.get("one", "/api/v1/overview")["sleep"]["since"]
+        time.sleep(7)  # longer than every timer here
+        d = self.get("two", "/api/v1/overview")  # looking wakes nobody, and shows who is there
+        self.assertTrue(asleep("one", "two", "three") and apps())
+        self.assertEqual(self.get("one", "/api/v1/overview")["sleep"]["since"], since)
+        self.assertEqual([s["online"] for s in d["servers"]], [True, True])
+        self.assertEqual({m["name"]: m["online"] for m in d["devices"]}, {"a": True, "b": True})
+
+        self.write("a", "x.txt", "2", ago=0)
+        self.until(lambda: self.read("b", "x.txt") == "2", "a change wakes the other machine", 15)
+        self.until(lambda: self.same("one", "two", "three"), "and the copies", 10)
+        self.until(lambda: asleep("one", "two", "three") and apps(), "and everything sleeps again")
+
+        self.stop("one")  # the main server goes away in the night
+        self.write("b", "x.txt", "3", ago=0)
+        self.until(lambda: self.read("a", "x.txt") == "3", "another server takes over from sleep")
+        self.start("one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_GREET_EVERY="1", RELAYGRID_MAIN="1", RELAYGRID_RETURN_AFTER="1")
+        self.until(lambda: self.health("one")["role"] == "primary" and self.same("one", "two", "three"), "the main server returns before the grid sleeps")
+        self.until(lambda: asleep("one", "two", "three") and apps(), "and everything sleeps once more")
+
+    def test_servers_update_themselves(self):
+        with open(os.path.join(ROOT, "server", "app.py"), encoding="utf-8") as f:
+            text = f.read()
+        with open(os.path.join(ROOT, "server", "dashboard.html"), "rb") as f:
+            page = f.read()
+        old = next(l for l in text.splitlines() if l.startswith("VERSION = "))
+        site = os.path.join(self.dir, "site")
+        os.makedirs(site)
+
+        def release(version, extra="", spoil=b""):
+            app = text.replace(old, f'VERSION = "{version}"\n' + extra).encode()
+            sums = {n: hashlib.sha256(b).hexdigest() for n, b in (("app.py", app), ("dashboard.html", page))}
+            for n, b in (("app.py", app + spoil), ("dashboard.html", page), ("server.json", json.dumps({"version": version, "files": sums}).encode())):
+                with open(os.path.join(site, n + "~"), "wb") as f:
+                    f.write(b)
+                os.replace(os.path.join(site, n + "~"), os.path.join(site, n))
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+        web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=site))
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        extra = dict(RELAYGRID_UPDATE=f"http://127.0.0.1:{web.server_port}", RELAYGRID_UPDATE_EVERY="1", RELAYGRID_GREET_EVERY="1")
+        release("90.0.0", spoil=b"#")
+        for n in ("one", "two"):
+            self.ports[n] = free_port()
+        go = {"one": lambda: self.start("one", wait=False, **extra), "two": lambda: self.start("two", first="one", wait=False, **extra)}
+        [f() for f in go.values()]
+        self.until(lambda: self.health("one") and self.health("two"), "both start")
+
+        def until(test, what):  # and does what docker does: starts a server again that ended
+            def check():
+                for n in go:
+                    if self.procs[n].poll() is not None:
+                        go[n]()
+                return test()
+            self.until(check, what, 60)
+
+        def log(n):
+            with open(os.path.join(self.dir, n + ".log")) as f:
+                return f.read()
+        version = lambda n: (self.health(n) or {}).get("version")
+        self.write("a", "x.txt", "kept")
+        self.sync("a")
+        until(lambda: "is damaged" in log("one") and "is damaged" in log("two"), "a damaged download is refused")
+        release("91.0.0", "raise SystemExit('broken')")
+        until(lambda: "91.0.0 was not installed" in log("one") and "91.0.0 was not installed" in log("two"), "one that can't start is refused")
+        self.req("one", "POST", "/api/v1/lock", {"device": "a", "app": "Game"})
+        self.until(lambda: self.get("two", "/api/v1/overview")["lock"]["held"], "the copy knows of the game")
+        release("92.0.0")
+        until(lambda: self.get("one", "/api/v1/overview")["update"]["offer"] == "92.0.0", "a good one is found")
+        time.sleep(3)
+        self.assertNotIn("92.0.0", (version("one"), version("two")), "nobody updates during a game")
+        self.req("one", "POST", "/api/v1/lock", {"device": "a", "action": "release"})
+        until(lambda: version("one") == version("two") == "92.0.0", "both update")
+        self.assertEqual((self.health("one")["role"], self.health("two")["role"]), ("primary", "copy"))
+        until(lambda: any(e["text"].endswith("to 92.0.0") for e in self.get("one", "/api/v1/overview")["events"]), "it is good, and in the log")
+        until(lambda: any(e["text"].endswith("to 92.0.0") for e in self.get("two", "/api/v1/overview")["events"]), "on both")
+        release("93.0.0", "import os\nif os.environ.get('RELAYGRID_BOOT'): raise SystemExit('only fails for real')")
+        until(lambda: "93.0.0 did not stay up" in log("one") + log("two") and version("one") == "92.0.0", "one that fails later is taken back")
+        until(lambda: "93.0.0 did not stay up" in log("one") and "93.0.0 did not stay up" in log("two") and version("one") == version("two") == "92.0.0", "on both servers")
+        self.sync("b")
+        self.assertEqual(self.read("b", "x.txt"), "kept")
 
     def test_blank_server_never_empties_a_machine(self):
         self.start("one")

@@ -23,8 +23,15 @@ Copy the save folder in `%APPDATA%\app.tequila.launcher` somewhere safe before t
 Build it with the compiler that is part of Windows, and put it next to `tequila.exe`:
 
 ```bat
-%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe -target:winexe -out:GTA6-Direct.exe -r:System.Windows.Forms.dll -r:System.Drawing.dll GTA6Direct.cs
+launcher\build.cmd "D:\Games\Grand Theft Auto VI\Compatibility\Tequila"
 ```
+
+It shows a full-screen loading screen until the game draws its first frames. For your own pictures, put `background.png` (or `.jpg`) and
+`logo.png` in a folder `GTA6-Direct-art` beside it. Without them it uses the picture that comes with the game.
+
+Settings changed in Tequila's own launcher are used at the next start: it reads `launcher-config.json` every time (`launcher/LauncherSettings.cs`),
+and the engine reads `settings.ini` itself. `GTA6-Direct.env` is for what isn't in there, or for a PC where Tequila's launcher was never opened.
+`GTA6-Direct.exe --show-settings FILE` writes what it would use to a file, without starting the game.
 
 It reads the engine's settings from `GTA6-Direct.env`: one `NAME=value` per line, and `ARGS=` for the engine's arguments.
 `%TEQUILA%`, `%GAMEROOT%` and environment variables are filled in. `GTA6-Direct.local.env` overrides it on one PC, and isn't synced.
