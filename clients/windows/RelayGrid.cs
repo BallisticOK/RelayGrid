@@ -28,11 +28,11 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("RelayGrid")]
-[assembly: AssemblyVersion("3.6.0.0")]
-[assembly: AssemblyFileVersion("3.6.0.0")]
+[assembly: AssemblyVersion("3.7.0.0")]
+[assembly: AssemblyFileVersion("3.7.0.0")]
 
 class Program {
-    public const string Version = "3.6.0";
+    public const string Version = "3.7.0";
     public static string Home = Environment.GetEnvironmentVariable("RELAYGRID_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RelayGrid");
 
     // Two set-ups with different homes can run side by side.
@@ -748,7 +748,8 @@ class SyncEngine {
         try {
             var b = new Dictionary<string, object>(); b["device"] = Cfg.device;
             int st; var d = Api.Json("POST", "/api/v1/sleep", b, 15000, out st);
-            object v; said = st == 200 ? "Everything is asleep until something changes" : st == 404 ? "The server in charge is too old for this" : d.TryGetValue("error", out v) ? v as string : "It didn't work";
+            object v; bool there = d.TryGetValue("asleep", out v) && true.Equals(v);
+            said = st == 200 ? (there ? "Everything is asleep until something changes" : "Sending everyone to sleep, one after the other") : st == 404 ? "The server in charge is too old for this" : d.TryGetValue("error", out v) ? v as string : "It didn't work";
             return st == 200 ? 0 : 4;
         } catch (ServerDown) { said = "No server can be reached"; return 2; }
     }

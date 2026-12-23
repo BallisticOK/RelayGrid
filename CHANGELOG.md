@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 3.7.0 (2026-12-23)
+
+- **Watch it fall asleep:** the server in charge tells one machine after the other, waits until each really sleeps, and goes last. The live map shows every signal, powers down what sleeps, and lights it up again when something changes. `RELAYGRID_SLEEP_PACE` sets the speed.
+- **Fixed:** during a big upload the live map hardly showed the files that go on to the other servers.
+
 ## 3.6.0 (2026-12-23)
 
 - **Sleep now:** in the tray menu of any PC, or `relaygrid.py sleep`: servers and apps go to sleep at once, unless a watched program runs or files are still on their way.

@@ -38,7 +38,7 @@ import zlib
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.6.0"
+VERSION = "3.7.0"
 
 
 def env(name, default=""):
@@ -105,6 +105,7 @@ MAIN = env("MAIN", "").strip().lower() in ("1", "true", "yes", "on")  # takes ch
 RETURN_AFTER = int(env("RETURN_AFTER", "20"))  # seconds the main server has to be in sync before it does
 GREET_EVERY = float(env("GREET_EVERY", "15"))  # seconds between two rounds of news among the servers
 SLEEP_AFTER = float(env("SLEEP_AFTER", "600"))  # seconds without any change until the whole grid goes quiet; 0: never
+SLEEP_PACE = float(env("SLEEP_PACE", "3"))  # seconds for each step on the way to sleep; the dashboard shows them
 HOLD = 6 * 3600  # how long a sleeping machine or copy waits on one silent connection
 TAKEOVER = int(env("TAKEOVER", "60"))  # seconds without the server in charge before a copy steps in
 URLS = [u.strip().rstrip("/") for u in env("URLS", "").split(",") if u.strip()]  # where browsers find it
@@ -721,6 +722,8 @@ class Mirror:
         self.checked = self.rehashed = self.witness = 0.0
         self.heard = 0  # the highest term a PC has mentioned
         self.contact = time.time()  # last sign of life from a primary
+        self.falling, self.slept, self.down = None, set(), []  # on the way to sleep: who asked, who was told to, who does
+        self.waits = {}  # who waited here for news lately, and can sleep
         self.asleep, self.asleep_since, self.active = False, 0.0, time.time()  # see maybe_sleep
         self.line, self.greeted = None, 0.0  # the connection a sleeping copy waits on; the last round of news
         self.recheck = False  # the server being copied may no longer be the one in charge
@@ -752,10 +755,80 @@ class Mirror:
         if self.role != "primary":
             return
         self.active = time.time()
+        self.stop_falling()
         if self.asleep:
             self.rise("something changed")
 
+    def sleeps(self, name):
+        return self.asleep or name in self.slept
+
+    def fall_asleep(self, active, who, why):
+        """One after the other: each is told, and has to be seen sleeping before the next one. This server goes last."""
+        with changed:
+            if self.falling is not None or self.asleep:
+                return True
+            if self.active != active:
+                return False
+            self.falling, self.slept, self.down = why, set(), []
+        threading.Thread(target=self.fall, args=(active, who, why), daemon=True).start()
+        return True
+
+    def fall(self, active, who, why):
+        fine = lambda: self.falling is not None and self.active == active and self.role == "primary"
+
+        def rest(seconds, until=lambda: False):
+            end = time.time() + seconds
+            while time.time() < end and fine() and not until():
+                time.sleep(min(.1, SLEEP_PACE))
+            return fine()
+        try:
+            show = lambda stage, name, way="", **x: emit("sleep", stage=stage, device=name, way=way, pace=SLEEP_PACE, why=why, **x)
+            lately = {n for n, t in list(self.waits.items()) if time.time() - t < 60}
+            servers = [p["name"] for p in servers_report() if p["online"] and p["name"] in lately]
+            order = servers + sorted(lately - set(servers) - set(PEERS), key=lambda n: (n == who, n))
+            if who:
+                show("ask", who, "up")
+                rest(SLEEP_PACE * 1.2)
+            for name in order:
+                if not fine():
+                    break
+                show("send", name, "down")
+                if not rest(SLEEP_PACE):
+                    break
+                with changed:
+                    if not fine():
+                        break
+                    self.slept.add(name)
+                    changed.notify_all()
+
+                def there():
+                    with held_lock:
+                        return any(h[1] == name for h in held.values())
+                rest(8, there)  # it comes back on its silent connection: it sleeps
+                ok = there()
+                if ok:
+                    self.down.append(name)
+                if not fine():
+                    break
+                show("down", name, "up", ok=ok)
+                rest(SLEEP_PACE * .6)
+            rest(SLEEP_PACE * .6)
+            if self.role == "primary" and self.lie_down(active):
+                show("all", NAME)
+                event("sleep", NAME, why)
+        finally:
+            self.stop_falling()
+
+    def stop_falling(self):
+        with changed:
+            if self.falling is None:
+                return
+            self.falling, self.slept, self.down = None, set(), []
+            changed.notify_all()
+        emit("sleep", stage="stop", device=NAME, way="", pace=SLEEP_PACE, why="something changed")
+
     def rise(self, why=""):
+        self.stop_falling()
         if not self.asleep:
             return
         look_at_held()  # those are not away just because they said nothing all night
@@ -768,6 +841,7 @@ class Mirror:
             changed.notify_all()  # everyone who waits hears it at once
         if self.role == "primary" and why:
             event("wake", NAME, why)
+            emit("sleep", stage="wake", device=NAME, way="", pace=SLEEP_PACE, why=why)
         self.nudge.set()
         self.wake.set()
 
@@ -776,6 +850,7 @@ class Mirror:
             if unless_after is not None and self.active != unless_after:
                 return False  # something came in just now
             self.asleep, self.asleep_since = True, time.time()
+            self.falling, self.slept, self.down = None, set(), []
             changed.notify_all()
         return True
 
@@ -790,7 +865,7 @@ class Mirror:
 
     def maybe_sleep(self):
         """The server in charge sends the whole grid to sleep, once every server has everything and nothing happens."""
-        if not SLEEP_AFTER or self.asleep or self.role != "primary":
+        if not SLEEP_AFTER or self.asleep or self.falling is not None or self.role != "primary":
             return
         now, active = time.time(), self.active
         quiet = now - active
@@ -805,13 +880,13 @@ class Mirror:
                 return
             if p.get("main") and not (self.took_over or {}).get("chosen"):
                 return  # that one is about to take its place back
-        if self.role == "primary" and self.lie_down(active):
-            event("sleep", NAME, "everything is in sync and nothing changes")
+        if self.role == "primary":
+            self.fall_asleep(active, "", "everything is in sync and nothing changes")
 
     def sleep_now(self, who):
         """Somebody asks for it. Returns why not, or nothing: a server that is away is no reason, unsynced files are."""
         active = self.active
-        if self.asleep:
+        if self.asleep or self.falling is not None:
             return ""
         lock = lock_info()
         if lock["held"]:
@@ -827,10 +902,7 @@ class Mirror:
                 return f"{p['name']} is still copying files"
             if p["online"] and p.get("main") and not (self.took_over or {}).get("chosen"):
                 return f"{p['name']} is about to take charge again"
-        if not self.lie_down(active):
-            return "Something changed just now"
-        event("sleep", NAME, f"{who} asked for it")
-        return ""
+        return "" if self.fall_asleep(active, who, f"{who} asked for it") else "Something changed just now"
 
     def request(self, method, path, body=None, timeout=40, base=None, size=None):
         u = urllib.parse.urlsplit(base or self.base or "")
@@ -1602,7 +1674,7 @@ def overview():
             "recent": recent, "storage": storage_stats(), "traffic": traffic_report(), "host": host_report(), "servers": servers_report(),
             "events": [dict(t=r[0], kind=r[1], server=r[2], text=r[3]) for r in q("SELECT t, kind, server, text FROM events ORDER BY id DESC LIMIT 40")],
             "update": {"on": bool(UPDATE), "checked": updates.checked, "offer": updates.offer},
-            "sleep": {"asleep": mirror.asleep, "since": mirror.asleep_since, "after": SLEEP_AFTER},
+            "sleep": {"asleep": mirror.asleep, "since": mirror.asleep_since, "after": SLEEP_AFTER, "falling": mirror.falling is not None, "down": list(mirror.down)},
             "server": dict(name=NAME, role=mirror.role, urls=URLS, term=mirror.term, main=MAIN, took_over=mirror.took_over, rescued=mirror.rescued,
                            **(dict(state=mirror.state, note=mirror.note, verified=mirror.verified) if mirror.role == "copy" else {}))}
 
@@ -1829,23 +1901,26 @@ class Handler(BaseHTTPRequestHandler):
             since = int(qs.get("since", ["0"])[0])
             # asleep=0 or 1: who asks can sleep, and does or doesn't. The answer comes when the grid changes to the other.
             state = {"0": False, "1": True}.get(qs.get("asleep", [""])[0])
-            deep = state is True and mirror.asleep
+            server = bool(self.headers.get("X-Sync-Server"))
+            name = (self.machine() if server else qs.get("device", [""])[0][:64]) or ""
+            if name and state is not None:
+                mirror.waits[name] = time.time()
+            deep = state is True and mirror.sleeps(name)
             end = time.time() + min(float(qs.get("timeout", ["25"])[0]), HOLD if deep else 55)
             if deep:
                 keep_alive(self.connection)
-                server = bool(self.headers.get("X-Sync-Server"))
                 with held_lock:
-                    held[id(self)] = (server, self.machine() if server else qs.get("device", [""])[0][:64], self.connection)
+                    held[id(self)] = (server, name, self.connection)
             try:
                 with changed:
-                    while current_rev() <= since and time.time() < end and state in (None, mirror.asleep):
+                    while current_rev() <= since and time.time() < end and state in (None, mirror.sleeps(name)):
                         changed.wait(max(0.1, end - time.time()))
             finally:
                 if deep:
                     with held_lock:
                         held.pop(id(self), None)
             self.news = current_rev() > since
-            return self.send(200, {"rev": current_rev(), "lock": lock_info(), "sleep": mirror.asleep})
+            return self.send(200, {"rev": current_rev(), "lock": lock_info(), "sleep": mirror.sleeps(name) if state is not None else mirror.asleep})
 
         if path == "/api/v1/lock":
             return self.send(200, lock_info())
@@ -2025,7 +2100,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/v1/sleep":  # "Sleep now" in an app
             why = mirror.sleep_now(str(body.get("device") or "Somebody")[:64])
-            return self.send(409, {"error": why}) if why else self.send(200, {"ok": True})
+            return self.send(409, {"error": why}) if why else self.send(200, {"ok": True, "asleep": mirror.asleep})
         if path == "/api/v1/devices/heartbeat":
             name = str(body.get("device", "?"))[:64]
             q("INSERT OR REPLACE INTO devices VALUES(?,?,?,?,?)",

@@ -14,7 +14,7 @@ It follows the same rules as clients/windows/RelayGrid.cs; docs/protocol.md expl
 import argparse, hashlib, http.client, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 
-VERSION = "3.6.0"
+VERSION = "3.7.0"
 HOME = os.environ.get("RELAYGRID_HOME") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "relaygrid")
 CONFIG = os.path.join(HOME, "config.json")
 COMMON = ["*.lock", "*.tmp", "~relaygrid-*", "~gta6sync-*", "desktop.ini", "Thumbs.db", ".DS_Store"]
@@ -622,7 +622,7 @@ def main():
     if a.cmd == "sleep":
         cfg = load_config()
         st, d = Api(cfg).json("POST", "/api/v1/sleep", {"device": cfg["device"]}, 15)
-        print("everything is asleep until something changes" if st == 200 else "the server in charge is too old for this" if st == 404 else d.get("error", "it didn't work"))
+        print(("everything is asleep until something changes" if d.get("asleep") else "sending everyone to sleep, one after the other") if st == 200 else "the server in charge is too old for this" if st == 404 else d.get("error", "it didn't work"))
         return 0 if st == 200 else 4
     if a.cmd == "dashboard":
         import dashboard

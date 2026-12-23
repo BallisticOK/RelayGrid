@@ -112,6 +112,9 @@ docker compose build --pull --no-cache && docker compose up -d
 The server in charge sends the whole grid to sleep when nothing has changed for `RELAYGRID_SLEEP_AFTER` seconds, every server is
 online with a complete copy, no machine has something left to sync, and no watched program runs.
 
+It does so one by one: it signals a copy or machine, waits until that one is back on its silent connection, and goes on with the next. It
+sleeps last. A change on the way stops this, and everyone stays awake. The live map shows each step.
+
 Asleep, nothing runs on a timer: no news between servers, no health checks by the apps, no heartbeats. Each machine and each copy
 holds one silent connection to the server in charge. The system sends an empty packet over it every 10 minutes, to notice when the
 other end is gone. Once an hour each app compares its folders, in case Windows missed a change.

@@ -914,7 +914,21 @@ h2,.eyebrow,.maphead h2{letter-spacing:.045em;text-transform:uppercase;font-weig
 #bins .bin.lit.leaving svg{animation-direction:alternate-reverse}
 @keyframes receive{to{transform:translateY(-2px) scale(1.16);filter:drop-shadow(0 0 5px currentColor)}}
 #bins .bin:focus-visible{outline-offset:2px}
-.node .model{transition:opacity .42s}
+.node .model{transition:opacity 1.8s,filter 1.8s}
+.node.asleep .model{filter:drop-shadow(0 8px 8px #01060bbb) grayscale(1) brightness(.36);opacity:.8}
+.node.peer.asleep .model{filter:hue-rotate(105deg) saturate(1.1) drop-shadow(0 0 13px #a050ff00) grayscale(1) brightness(.36)}
+.node.asleep .model *{animation-play-state:paused}
+.node .caption,.node .caption strong,.node .status,.node .specs{transition:color 1.8s,opacity 1.8s,border-color 1.8s}
+.node.asleep .caption strong,.node.asleep .status{color:#7d8791}.node.asleep .specs{opacity:.35}
+.node.asleep .caption{border-color:#4a5159!important}
+.node.asleep .status:before{background:#5c646c!important;box-shadow:none!important}.node.told .status{color:#e6dcff}
+.links path,.links circle,.lane,.floor{transition:opacity 1.8s}
+.links .dim{opacity:.1!important}.lane.dim{opacity:.2}
+.resting .links .strand,.resting .links .twin,.resting .links .via{opacity:.13}.resting .floor{opacity:.35}
+#bins{transition:opacity 1.8s,filter 1.8s}.resting #bins{opacity:.45;filter:grayscale(1)}
+#sleepline{position:absolute;left:50%;bottom:17%;transform:translateX(-50%);z-index:4;max-width:94%;padding:.5rem 1.1rem;background:#0d0f12f2;border:1px solid #6b6480;border-radius:3px;color:#e6dcff;font:.95rem var(--mono);text-align:center;opacity:0;transition:opacity .8s;pointer-events:none}
+#sleepline.on{opacity:1}
+.mach.nap .av,.mach.nap b{color:#7d8791!important}.mach.nap .av{filter:grayscale(1) brightness(.6)}.mach.nap .tag{color:#9aa3ad;background:#24282d;border-color:#3a4047}
 .specs{position:absolute;left:50%;top:97%;transform:translateX(-50%);display:flex;gap:.8rem;background:#101316f0;border:1px solid #454b53;border-radius:3px;padding:.24rem .62rem .32rem;z-index:3;white-space:nowrap}
 .specs span{display:grid;grid-template-columns:auto auto;column-gap:.42rem;align-items:baseline;min-width:4.9rem;justify-content:space-between}
 .specs em{font-style:normal;color:var(--muted);font-size:.82rem}.specs b{font-size:.95rem}
@@ -1223,6 +1237,8 @@ let peerKey="";
 const isCopy=()=>data?.server?.role==="copy";
 // The app on a PC serves this page too (data.local). It then shows the grid as that PC sees it, also when no server answers.
 const noServer=()=>!!data?.server?.offline;
+// Whether a machine or server sleeps; without a name: the one in charge, which goes last.
+const napping=n=>!noServer()&&!!data?.sleep&&(data.sleep.asleep||!!n&&(data.sleep.down||[]).includes(n));
 const reach=p=>!p.pc?"":p.pc.up?`<small>${esc(data.local?.device||"This PC")} reaches it in ${Math.round(p.pc.ms)} ms</small>`:p.online?`<small>${esc(data.local?.device||"This PC")} can’t reach it, but another server can</small>`:"";
 // The address of a server that suits how this page was opened (home network or Tailscale).
 function peerUrl(p){if(p.pc?.url&&originOf(p.pc.url)===p.pc.url)return p.pc.url;const at=h=>/^100\./.test(h)?"ts":"lan",want=at(location.hostname),list=(p.urls||[]).filter(u=>originOf(u)===u);return list.find(u=>at(new URL(u).hostname)===want)||list[0]||""}
@@ -1451,7 +1467,7 @@ function overview(el, fresh) {
   const nFiles = all.reduce((a, f) => a + f.files, 0), behind = d.devices.filter(m => m.online && !/^(in sync|synced)/.test(m.status || ""));
   const online=d.devices.filter(x=>x.online).length;
   const copies=(d.servers||[]).filter(p=>p.role!=="primary"),main=(d.servers||[]).find(p=>p.role==="primary"),S=d.server||{};
-  const head = noServer() ? "No server can be reached" : isCopy() ? (S.state==="stopped"?"Copying has stopped":S.state==="copying"?"Copying files":main&&!main.online?`${esc(main.name)} is offline`:"Full copy, up to date") : !online ? (d.devices.length?"Machines offline":"Waiting for a machine") : L.held ? `${esc(L.app||"In use")} ${L.app?"is running ":""}on ${esc(L.device)}` : behind.length ? "Catching up" : online<d.devices.length ? "Online machines in sync" : "Everything is in sync";
+  const head = noServer() ? "No server can be reached" : d.sleep?.asleep ? "Everything is asleep" : d.sleep?.falling ? "Going to sleep" : isCopy() ? (S.state==="stopped"?"Copying has stopped":S.state==="copying"?"Copying files":main&&!main.online?`${esc(main.name)} is offline`:"Full copy, up to date") : !online ? (d.devices.length?"Machines offline":"Waiting for a machine") : L.held ? `${esc(L.app||"In use")} ${L.app?"is running ":""}on ${esc(L.device)}` : behind.length ? "Catching up" : online<d.devices.length ? "Online machines in sync" : "Everything is in sync";
   const away=copies.filter(p=>!p.online||p.state==="stopped"),safe=copies.filter(p=>p.online&&p.state==="in sync"&&!p.behind);
   const names=l=>esc(l.map(p=>p.name).join(" and "));
   const extra=away.length?` ${names(away)} isn’t copying right now.`:safe.length?` Also saved on ${names(safe)}.`:copies.length?` ${names(copies)} is catching up.`:"";
@@ -1485,16 +1501,17 @@ function overview(el, fresh) {
   const s = d.storage;
   count($("#k0"), nFiles, n => Math.round(n).toLocaleString()); count($("#k1"), s.versions, n => Math.round(n).toLocaleString());
   count($("#k2"), s.stored_bytes, fmtSize); count($("#k3"), s.disk_free, fmtSize);
-  $("#machines").innerHTML = d.devices.length ? d.devices.map(m => `<div class="mach"><div class="av" style="color:${color(m.name)}">${icon(devIcon(m.name))}</div>
+  $("#machines").innerHTML = d.devices.length ? d.devices.map(m => `<div class="mach ${m.online&&napping(m.name)?"nap":""}"><div class="av" style="color:${color(m.name)}">${icon(devIcon(m.name))}</div>
       <div><b>${esc(m.name)}</b><small>${esc((m.status || "").split(" · ")[0] || "No status yet")}, seen ${ago(m.seen, now())}</small><small class="faint">Sync app ${esc(m.version)}, ${esc(m.addr)}</small></div>
-      ${L.held && L.device === m.name ? `<span class="tag play">${icon("play")}In use</span>` : `<span class="tag ${m.online ? "on" : ""}">${m.online ? "Online" : "Offline"}</span>`}</div>`).join("") : `<div class="none">No machine has checked in yet.</div>`;
+      ${L.held && L.device === m.name ? `<span class="tag play">${icon("play")}In use</span>` : `<span class="tag ${m.online ? "on" : ""}">${m.online ? napping(m.name)?"Asleep":"Online" : "Offline"}</span>`}</div>`).join("") : `<div class="none">No machine has checked in yet.</div>`;
   if($("#serverRows")){
     const own={name:S.name,online:!noServer(),pc:S.pc,main:S.main,seen:d.local?.known,role:S.role,rev:d.rev,state:S.state,self:true,files:nFiles,stored_bytes:s.stored_bytes,disk_free:s.disk_free,disk_total:s.disk_total,host:d.host,verified:S.verified};
     $("#serverCount").textContent=(!noServer()+d.servers.filter(p=>p.online).length)+" / "+(1+d.servers.length)+" online";
     $("#serverRows").innerHTML=[own,...d.servers].map(p=>{const url=p.self?"":peerUrl(p),bad=!p.online||p.state==="stopped";
-      return `<div class="mach"><div class="av" style="color:${p.role==="primary"?"var(--accent)":"var(--peer)"}">${icon("server")}</div>
+      const z=p.online&&napping(p.role==="primary"?"":p.name)&&!p.behind&&p.state!=="stopped";
+      return `<div class="mach ${z?"nap":""}"><div class="av" style="color:${p.role==="primary"?"var(--accent)":"var(--peer)"}">${icon("server")}</div>
       <div><b>${esc(p.name)}</b>${p.online&&p.host?`<small>Load ${Math.round(100*p.host.load/p.host.cpus)}%, memory ${Math.round(100-100*p.host.mem_free/p.host.mem_total)}%, disk ${Math.round(100-100*p.disk_free/p.disk_total)}% used</small>`:""}<small>${plural(p.files,"file")}, ${fmtSize(p.stored_bytes)} with history, ${fmtSize(p.disk_free)} free</small><small class="faint">${p.role==="primary"?(p.online?(p.main?"Main server, in charge":"In charge: takes every change"):"Was in charge"):p.note&&bad?esc(p.note):p.verified?"Matched with the main server "+ago(p.verified,now()):"Not compared yet"}${p.main&&p.role!=="primary"?". Main server, takes charge again once it has everything":""}${p.online?"":", seen "+ago(p.seen,p.self?Date.now()/1000:now())}</small>${reach(p)}${url?`<small><a href="${esc(url)}/#live" target="_blank" rel="noreferrer noopener">Open its dashboard</a></small>`:""}</div>
-      <span class="tag ${bad?"":"on"}">${p.role==="primary"?(p.online?(d.sleep?.asleep&&!noServer()?"In charge, asleep":"In charge"):"Offline"):!p.online?"Offline":d.sleep?.asleep&&!noServer()&&!p.behind&&p.state!=="stopped"?"Asleep":p.self?(S.state==="in sync"?"Full copy":S.state==="stopped"?"Stopped":"Copying"):peerWords(p)}</span></div>`}).join("");
+      <span class="tag ${bad?"":"on"}">${p.role==="primary"?(p.online?(z?"In charge, asleep":"In charge"):"Offline"):!p.online?"Offline":z?"Asleep":p.self?(S.state==="in sync"?"Full copy":S.state==="stopped"?"Stopped":"Copying"):peerWords(p)}</span></div>`}).join("");
   }
   if($("#comings"))$("#comings").innerHTML=d.events.slice(0,6).map(e=>`<div class="mach"><div class="av" style="color:${e.kind==="down"?"var(--faint)":e.kind==="charge"?"var(--accent)":"var(--peer)"}">${icon(e.kind==="down"?"x":"server")}</div><div><b>${esc(e.server)}</b><small>${esc(e.kind==="charge"?"In charge: "+e.text:e.kind==="copy"?"Became a copy: "+e.text:e.kind==="sleep"?"Fell asleep: "+e.text:e.kind==="wake"?"Woke up: "+e.text:e.text)}</small></div><small class="faint" style="margin-left:auto;white-space:nowrap">${ago(e.t,d.local?Date.now()/1000:now())}</small></div>`).join("");
   $("#latest").innerHTML = groupsHtml(groups(d.recent).slice(0, 5));
@@ -1879,6 +1896,8 @@ const Live = (() => {
   const speed = v=>fmtSize(v)+"/s";
   const clock = t=>new Date(t*1000).toTimeString().slice(0,8);
   let root,mini,es,raf,ro,interval,retry,ctx,W,H,S,paths,modelKey,stations,fs,shown,latest;
+  let nap=new Set(),told="",waking=0,wakers=[],hush;  // what the map shows as asleep; "" is the server in charge
+  let busy=new Map(),wasBusy="";  // who is fetching files right now
   let painted=new Set(),showMsgs,filter,records,replay,flights,dirty,bytes,total,per,moving,next,seen,connected;
   const byDevice = name=>{
     if(!per.has(name)){ if(per.size>=512)per.delete(per.keys().next().value); per.set(name,{up:0,down:0}); }
@@ -1888,8 +1907,9 @@ const Live = (() => {
     if(root?.isConnected && mini===small){update();return}
     close();
     mini=small; showMsgs=true; filter="all"; modelKey=null; shown=null; latest=null; connected=false;
+    nap=new Set(); told=""; waking=0; wakers=[];
     flights=[]; records=[]; bytes=[]; total={files:0,msgs:0}; per=new Map(); moving=new Map(); next=new Map(); seen=new Set();
-    const map = '<div class="stage" id="stage"><div class="floor"></div><svg class="links" aria-hidden="true"></svg><canvas aria-hidden="true"></canvas><div id="nodes"></div><div id="bins"></div></div>';
+    const map = '<div class="stage" id="stage"><div class="floor"></div><svg class="links" aria-hidden="true"></svg><canvas aria-hidden="true"></canvas><div id="nodes"></div><div id="bins"></div>'+(small?"":'<div id="sleepline" role="status"></div>')+'</div>';
     const action = (id,ic,label)=>`<button class="btn sm" id="${id}" title="${label}" aria-label="${label}">${icon(ic)}<span>${label}</span></button>`;
     el.innerHTML=mini?map:`<div id="console">
       <section class="mapbox">
@@ -1988,15 +2008,64 @@ const Live = (() => {
     const html=v.map(([n,p])=>{const k=p===null||!on?null:Math.round(Math.max(0,p*100));return `<span class="${k>90?"hot":k>75?"warm":""}"><em>${n}</em><b class="num">${k===null?"–":k+"%"}</b><i><u style="width:${Math.min(100,k||0)}%"></u></i></span>`}).join("");
     if(el._h!==html)el.innerHTML=el._h=html;
   }
+  // ---- sleeping: the servers do it step by step, and the map follows at the same slow pace
+  function glide(way,name,ms,say){
+    if(document.hidden||still||replay||!paths?.has(way+name))return;
+    flights.push({k:way+name,way,birth:tick(),msg:false,color:"#e6dcff",e:{kind:"sleep",device:name,size:0,say},folder:false,rev:false,duration:ms});requestDraw();
+  }
+  function sayLine(text,stay){
+    const el=$id("sleepline");if(!el)return;
+    clearTimeout(hush);el.textContent=text;el.classList.add("on");
+    if(!stay)hush=setTimeout(()=>el.classList.remove("on"),6000);
+  }
+  function wakeUp(e,all){
+    // The machines are awake already; only the picture takes its time.
+    const mine=++waking,step=(e.pace||3)*350,out=stations.filter(d=>d.online&&nap.has(d.name));
+    wakers.forEach(clearTimeout);wakers=[];told="";nap.delete("");statuses();
+    out.forEach((d,i)=>{
+      const at=500+i*step*.7;
+      wakers.push(setTimeout(()=>glide("down",d.name,step*1.5,"Wake signal"),at),setTimeout(()=>{nap.delete(d.name);statuses()},at+step*1.4));
+    });
+    wakers.push(setTimeout(()=>{if(waking===mine){waking=0;load().catch(()=>{})}},700+out.length*step*.7+step*1.5));
+    sayLine(all?homeName+" is awake and wakes the others: "+e.why:"Staying awake: "+e.why);
+  }
+  function sleepEvent(e){
+    const ms=(e.pace||3)*1000,s=e.stage;
+    if(!data.sleep)data.sleep={asleep:false,down:[]};
+    if(["ask","send"].includes(s)&&waking){wakers.forEach(clearTimeout);wakers=[];waking=0;nap.clear()}
+    if(s==="ask"){sayLine(e.device+" asks everyone to sleep",true);glide("up",e.device,ms*1.1,"Sleep request")}
+    if(s==="send"){told=e.device;sayLine(homeName+" tells "+e.device+" to sleep",true);glide("down",e.device,ms,"Sleep signal")}
+    if(s==="down"){
+      told="";
+      if(e.ok){data.sleep.down=[...(data.sleep.down||[]),e.device];nap.add(e.device);glide("up",e.device,ms*.5,"Asleep")}
+      sayLine(e.device+(e.ok?" is asleep":" didn’t answer"),true);
+    }
+    if(s==="all"){told="";data.sleep.asleep=true;data.sleep.since=e.t;for(const d of stations)nap.add(d.name);nap.add("");sayLine("Everything is asleep. The next change wakes it.",true)}
+    if(s==="stop"||s==="wake"){data.sleep={...data.sleep,asleep:false,down:[]};wakeUp(e,s==="wake")}
+    statuses();note(e);
+    if(s==="down"||s==="all")load().catch(()=>{});
+  }
+  function shade(){
+    root.classList.toggle("resting",nap.has(""));
+    for(const el of root.querySelectorAll("[data-u]"))el.classList.toggle("dim",nap.has(stations[el.dataset.u-1]?.name));
+  }
   function statuses(){
+    if(!waking){
+      nap=new Set(stations.filter(d=>napping(d.name)).map(d=>d.name));if(napping())nap.add("");
+      if(!mini&&nap.has("")&&!$id("sleepline").classList.contains("on"))sayLine("Everything is asleep. The next change wakes it.",true);
+      if(!mini&&!nap.size&&!data.sleep?.falling&&$id("sleepline").textContent.startsWith("Everything is asleep"))$id("sleepline").classList.remove("on");
+    }
     const s=$("#unit0 .status");
     const up=connected&&!noServer();
     s.textContent=noServer()?"Offline":connected?(mini?"Online":"Rev "+data.rev):"Connecting";s.classList.toggle("absent",!up);$id("unit0").classList.toggle("offline",noServer());
+    if(up&&nap.has(""))s.textContent="Asleep";$id("unit0").classList.toggle("asleep",nap.has(""));
     stations.forEach((d,i)=>{
       let u=$id("unit"+(i+1)),s=$(".status",u);
       u.classList.toggle("offline",!d.online);s.classList.toggle("absent",!d.online);
-      s.textContent=d.peer?peerWords(d.peer):data.lock.held&&d.name===data.lock.device?"In use":d.online?"Online":"Offline";
+      const z=d.online&&nap.has(d.name);u.classList.toggle("asleep",z);u.classList.toggle("told",told===d.name);
+      s.textContent=z?"Asleep":told===d.name?"Going to sleep":d.peer?(tick()-(busy.get(d.name)??-1e9)<1500?"Copying files":peerWords(d.peer)):data.lock.held&&d.name===data.lock.device?"In use":d.online?"Online":"Offline";
     });
+    shade();
   }
 
   // Lay out each machine and folder with its own addressable path. The static
@@ -2035,9 +2104,9 @@ const Live = (() => {
     $id("stage").querySelectorAll(".lane").forEach(x=>x.remove());
     paths=new Map();
     const rails=$(".links",root);rails.replaceChildren();
-    function wire(k,path,style,arrows){
+    function wire(k,path,style,arrows,unit){
       const p=document.createElementNS("http://www.w3.org/2000/svg","path");
-      p.setAttribute("d",path);p.setAttribute("class",style);rails.append(p);
+      p.setAttribute("d",path);p.setAttribute("class",style);if(unit)p.dataset.u=unit;rails.append(p);
       const len=p.getTotalLength(),n=Math.ceil(len/4)||1;
       const pts=Array.from({length:n+1},(_,i)=>p.getPointAtLength(len*i/n));
       const track={len,pts};paths.set(k,track);
@@ -2045,7 +2114,7 @@ const Live = (() => {
         const r=Math.max(3,5*S);
         for(const a of (len>130?[.1,.5,.9]:[.5])){
           const [x,y,angle]=point(track,a);
-          defs.push(`<path class="${style} arrow" transform="translate(${x} ${y}) rotate(${angle*180/Math.PI})" d="M-${r},-${r}L0 0 -${r} ${r}"/>`);
+          defs.push(`<path ${unit?`data-u="${unit}"`:""} class="${style} arrow" transform="translate(${x} ${y}) rotate(${angle*180/Math.PI})" d="M-${r},-${r}L0 0 -${r} ${r}"/>`);
         }
       }
     }
@@ -2060,12 +2129,12 @@ const Live = (() => {
         if(board && unitH>=150 && Math.abs(b-a)>145){
           const label=document.createElement("span");
           label.className="lane cut mono "+w;
-          label.id="lane"+w+i;
+          label.id="lane"+w+i;label.dataset.u=i+1;
           label.style.cssText=`left:${m}px;width:${Math.abs(a-b)-8}px;top:${y1}px`;
           label.textContent=ix?"Download":"Upload";
           root.append(label);
         }
-        wire(w+d.name,`M${points[0]} ${points[1]}C${m} ${points[1]} ${m} ${points[3]} ${points[2]} ${points[3]}`,d.online&&!noServer()?w:"disconnected",true);
+        wire(w+d.name,`M${points[0]} ${points[1]}C${m} ${points[1]} ${m} ${points[3]} ${points[2]} ${points[3]}`,d.online&&!noServer()?w:"disconnected",true,i+1);
       });
     });
     fs.forEach((f,i)=>{
@@ -2093,7 +2162,7 @@ const Live = (() => {
       const mid=base-(base-b)*(.24+.23*Math.abs(x-centerX)/centerX);
       wire("bin"+key(f),`M${a} ${b} C${a} ${mid} ${xx} ${mid-8*S} ${xx} ${base-3}`+(row?`V${y-gap/2}H${x}V${y}`:`V${y}`),"strand");
     });
-    rails.insertAdjacentHTML("beforeend",defs.join(""));
+    rails.insertAdjacentHTML("beforeend",defs.join(""));shade();
     dirty=true;requestDraw();
   }
   function point(track,p){
@@ -2108,10 +2177,12 @@ const Live = (() => {
     if(!paths?.has(k))return;
     const pace=slowFlow?2:1;
     const ts=tick()+delay*pace,lane=k+way+msg,birth=Math.max(ts,next.get(lane)||0);
-    if(birth-ts>1900||flights.length>=100)return;
+    // Every line has its own limit, so a big upload can't push the copies to the other servers off the map.
+    if(birth-ts>1900||flights.length>=400)return;
+    if((msg||part==="folder")&&flights.filter(f=>f.lane===lane).length>=(msg?4:6))return;
     if(next.size>=512)next.delete(next.keys().next().value);
     next.set(lane,birth+(msg?135:205));
-    flights.push({k,way,birth,msg,e,folder:part==="folder",rev:part==="folder"&&way==="down",duration:pace*(msg?850:part==="folder"?1150:1300)});
+    flights.push({k,lane,way,birth,msg,e,folder:part==="folder",rev:part==="folder"&&way==="down",duration:pace*(msg?850:part==="folder"?1150:1300)});
     requestDraw();
   }
   function requestDraw(){
@@ -2119,7 +2190,7 @@ const Live = (() => {
   }
   // Trace a luminous ribbon along the actual arc length, including corners.
   function drawPacket(f,path,u){
-    const color=palette[f.way],msg=f.msg;
+    const color=f.color||palette[f.way],msg=f.msg;
     const mass=msg?.5:1+Math.min(.65,Math.log2(1+(f.e.size||0)/4096)/21);
     const r=Math.min(S*5.6*mass,Math.max(2.3,path.len*.064));
     const pos=v=>point(path,f.rev?1-v:v);
@@ -2191,6 +2262,7 @@ const Live = (() => {
     es=new EventSource("/api/v1/live");
     es.onmessage=ev=>{
       const e=JSON.parse(ev.data);
+      if(e.kind==="sleep")return sleepEvent(e);
       if(e.device&&e.kind!=="lock"&&e.kind!=="change"&&!stations.some(d=>d.name===e.device))refreshDevices();
       if(e.kind==="talk"&&e.topic==="heartbeat"&&e.way==="down"&&stations.some(d=>d.name===e.device&&!d.online))refreshDevices();
       if(e.kind==="hello"){
@@ -2217,6 +2289,7 @@ const Live = (() => {
     };
   }
   function transfer(e,hello){
+    if(e.way==="down")busy.set(e.device,tick());
     let m=moving.get(e.id);
     if(!m){
       m={done:hello?e.done:0,t:e.t,rate:0,last:tick(),...e};
@@ -2273,11 +2346,16 @@ const Live = (() => {
     dirty=true;render();
   }
   function log(){
-    const list=(replay?replay.rows:records).filter(e=>filter==="all"?(showMsgs||e.kind!=="talk"): (filter==="messages"?e.kind==="talk":e.kind!=="talk"&&e.kind!=="lock")).slice(0,80);
+    const list=(replay?replay.rows:records).filter(e=>filter==="all"?(showMsgs||e.kind!=="talk"): (filter==="messages"?e.kind==="talk":!["talk","lock","sleep"].includes(e.kind))).slice(0,80);
     const out=$id("events");
     const html=list.map(e=>{
       const talk=e.kind==="talk",lock=e.kind==="lock",down=e.way==="down",bad=e.ok===false;
       const way=e.deleted||bad?"remove":down?"down":"up";
+      if(e.kind==="sleep"){
+        const [act,say]={ask:["Sleep","Asks everyone to sleep"],send:["Sleep","Sleep signal"],down:["Asleep",e.ok?"Confirmed: asleep":"No answer"],all:["Asleep","Everything is asleep"],stop:["Awake","Stays awake: "+e.why],wake:["Awake","Wakes everyone: "+e.why]}[e.stage]||["Sleep",""];
+        const who=e.stage==="send"?homeName+" → "+e.device:e.way==="up"?e.device+" → "+homeName:homeName;
+        return `<div class="event ${way}" title="${esc([when(e.t),who,say].join(" · "))}"><time>${clock(e.t)}</time><span class="kind">${icon("server")}<span>${act}</span></span><span class="route cut">${esc(who)}</span><b class="cut">${esc(say)}</b><span class="num"></span></div>`;
+      }
       const label=talk?(topics[e.topic]||e.topic)+(down&&e.code?" · "+e.code:""):lock?(e.held?(e.app||"A watched program")+" started":"No longer in use"):bad?"Transfer failed":e.path?tail(e.path):e.sha?.slice(0,14);
       const route=lock?e.device||"Program closed":down?homeName+" → "+e.device:e.device+" → "+homeName;
       const folder=fs.find(f=>f.l===e.launcher&&f.id===e.folder);
@@ -2328,6 +2406,8 @@ const Live = (() => {
       replay.rows.unshift(e);dirty=true;
       replay.due=t+(slowFlow?2:1)*(replay.at===replay.list.length?3000:650);
     }
+    const nowBusy=[...busy].filter(([,at])=>t-at<1500).map(([n])=>n).join("|");
+    if(nowBusy!==wasBusy){wasBusy=nowBusy;statuses()}
     if(!mini)chart();
     if(!mini && (painted.size||flights.length)){
       const active=new Map();
@@ -2353,7 +2433,7 @@ const Live = (() => {
         }else{
           const e=f?.e,caption=el.classList.contains("up")?"Upload":"Download";
           const name=e?.path||e?.sha&&records.find(r=>r.sha===e.sha)?.path;
-          const label=f?(f.msg?topics[e.topic]:name?name.split("/").pop():fmtSize(e.size)):caption;
+          const label=f?(e.say?e.say:f.msg?topics[e.topic]:name?name.split("/").pop():fmtSize(e.size)):caption;
           if(el.textContent!==label)el.textContent=label;
           el.classList.toggle("active",!!f);
         }
@@ -2377,6 +2457,7 @@ const Live = (() => {
   }
   function close(){
     if(!root)return;
+    wakers.forEach(clearTimeout);clearTimeout(hush);
     ro?.disconnect();clearInterval(interval);clearTimeout(retry);es?.close();es=null;
     clearMotion();root=replay=paths=ctx=null;document.body.classList.remove("immersive");
   }

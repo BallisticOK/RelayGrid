@@ -412,8 +412,8 @@ class Grid(unittest.TestCase):
 
     def test_sleep_now(self):
         exe = os.environ.get("RELAYGRID_TEST_AGENT")
-        self.start("one", first="one", RELAYGRID_GREET_EVERY="1")
-        self.start("two", first="one", RELAYGRID_GREET_EVERY="1")
+        self.start("one", first="one", RELAYGRID_GREET_EVERY="1", RELAYGRID_SLEEP_PACE="0.5")
+        self.start("two", first="one", RELAYGRID_GREET_EVERY="1", RELAYGRID_SLEEP_PACE="0.5")
         self.write("a", "x.txt", "1")
         self.sync("a", "b")
         home = os.path.join(self.dir, "a", "home")
@@ -422,13 +422,36 @@ class Grid(unittest.TestCase):
             r = subprocess.run([exe, "--sleep"], env={**os.environ, "RELAYGRID_HOME": home}, capture_output=True, text=True, timeout=30) if exe else self.client("a", "sleep")
             return r.returncode, r.stdout
         asleep = lambda: [self.health(n)["asleep"] for n in ("one", "two")]
-        self.until(lambda: nap()[0] == 0, "it sleeps at once, long before the usual time", 15)
-        self.until(lambda: asleep() == [True, True], "the copy hears it", 5)
+        steps = []
+
+        def watch():
+            c = http.client.HTTPConnection("127.0.0.1", self.ports["one"], timeout=30)
+            c.request("GET", "/api/v1/live", headers={"Authorization": "Bearer " + TOKEN})
+            r = c.getresponse()
+            while not steps or steps[-1][0] != "wake":
+                line = r.readline()
+                if line.startswith(b"data:"):
+                    e = json.loads(line[5:])
+                    if e.get("kind") == "sleep":
+                        steps.append((e["stage"], e["device"], e.get("ok")))
+            c.close()
+        time.sleep(1)
+        w = threading.Thread(target=watch, daemon=True)
+        w.start()
+        time.sleep(1)
+        self.until(lambda: nap()[0] == 0, "it goes to sleep long before the usual time", 15)
+        self.assertEqual(asleep(), [False, False])  # one after the other, not at once
+        self.until(lambda: asleep() == [False, True], "the copy first", 10)
+        self.until(lambda: asleep() == [True, True], "the server in charge last", 10)
         self.assertEqual(nap()[0], 0)
         self.write("b", "x.txt", "2", ago=0)
         self.sync("b")
         self.until(lambda: asleep() == [False, False] and self.same("one", "two"), "a change still wakes them", 10)
+        w.join(10)
+        self.assertEqual(steps, [("ask", "a", None), ("send", "two", None), ("down", "two", True), ("all", "one", None), ("wake", "one", None)])
+        self.assertEqual(nap()[0], 0)  # a game that starts on the way stops it
         self.req("one", "POST", "/api/v1/lock", {"device": "b", "app": "Game"})
+        time.sleep(3)
         code, said = nap()
         self.assertEqual(code, 4)
         self.assertIn("Game is running on b", said)
@@ -439,10 +462,10 @@ class Grid(unittest.TestCase):
 
     def test_sleeps_until_something_changes(self):
         exe = os.environ.get("RELAYGRID_TEST_AGENT")
-        self.start("one", first="one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_GREET_EVERY="1", RELAYGRID_MAIN="1", RELAYGRID_RETURN_AFTER="1")
-        self.start("two", "three", first="one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_GREET_EVERY="1")
+        self.start("one", first="one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_SLEEP_PACE="0.2", RELAYGRID_GREET_EVERY="1", RELAYGRID_MAIN="1", RELAYGRID_RETURN_AFTER="1")
+        self.start("two", "three", first="one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_SLEEP_PACE="0.2", RELAYGRID_GREET_EVERY="1")
         self.stop("one")  # again, now that it can know the others
-        self.start("one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_GREET_EVERY="1", RELAYGRID_MAIN="1", RELAYGRID_RETURN_AFTER="1")
+        self.start("one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_SLEEP_PACE="0.2", RELAYGRID_GREET_EVERY="1", RELAYGRID_MAIN="1", RELAYGRID_RETURN_AFTER="1")
         self.write("a", "x.txt", "1")
         self.sync("a", "b")
         for n in "ab":
@@ -476,7 +499,7 @@ class Grid(unittest.TestCase):
         self.stop("one")  # the main server goes away in the night
         self.write("b", "x.txt", "3", ago=0)
         self.until(lambda: self.read("a", "x.txt") == "3", "another server takes over from sleep")
-        self.start("one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_GREET_EVERY="1", RELAYGRID_MAIN="1", RELAYGRID_RETURN_AFTER="1")
+        self.start("one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_SLEEP_PACE="0.2", RELAYGRID_GREET_EVERY="1", RELAYGRID_MAIN="1", RELAYGRID_RETURN_AFTER="1")
         self.until(lambda: self.health("one")["role"] == "primary" and self.same("one", "two", "three"), "the main server returns before the grid sleeps")
         self.until(lambda: asleep("one", "two", "three") and apps(), "and everything sleeps once more")
 

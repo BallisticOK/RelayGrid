@@ -25,6 +25,7 @@ Environment variables. Only the token is required.
 | `RELAYGRID_MAIN` | off | `1` on the server that should be in charge whenever it can. After an outage it fetches everything it missed, compares its files, and takes charge again by itself. Set it on one server only. |
 | `RELAYGRID_RETURN_AFTER` | `20` | Seconds the main server has to be in sync before it takes charge again. Doubles with every return within an hour, up to 15 minutes. |
 | `RELAYGRID_SLEEP_AFTER` | `600` | Seconds without any change until the whole grid [sleeps](servers.md#sleep). At most 120 when no machine is on. `0`: never. |
+| `RELAYGRID_SLEEP_PACE` | `3` | Seconds for each step while the grid falls asleep, one machine after the other. |
 | `RELAYGRID_UPDATE` | | `github`: the server [installs new releases by itself](servers.md#updating). Or the https address of a folder with `server.json`, `app.py` and `dashboard.html`. |
 | `RELAYGRID_UPDATE_EVERY` | `21600` | Seconds between two looks for a new release. |
 | `RELAYGRID_GREET_EVERY` | `15` | Seconds between two rounds of news among the servers. One that is silent for three rounds is shown as offline. |
