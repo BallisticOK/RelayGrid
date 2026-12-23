@@ -410,6 +410,33 @@ class Grid(unittest.TestCase):
             self.assertIn('VERSION = "91.0.0"', f.read())
         self.assertTrue(os.path.exists(os.path.join(code, "relaygrid.py.old")))
 
+    def test_sleep_now(self):
+        exe = os.environ.get("RELAYGRID_TEST_AGENT")
+        self.start("one", first="one", RELAYGRID_GREET_EVERY="1")
+        self.start("two", first="one", RELAYGRID_GREET_EVERY="1")
+        self.write("a", "x.txt", "1")
+        self.sync("a", "b")
+        home = os.path.join(self.dir, "a", "home")
+
+        def nap():
+            r = subprocess.run([exe, "--sleep"], env={**os.environ, "RELAYGRID_HOME": home}, capture_output=True, text=True, timeout=30) if exe else self.client("a", "sleep")
+            return r.returncode, r.stdout
+        asleep = lambda: [self.health(n)["asleep"] for n in ("one", "two")]
+        self.until(lambda: nap()[0] == 0, "it sleeps at once, long before the usual time", 15)
+        self.until(lambda: asleep() == [True, True], "the copy hears it", 5)
+        self.assertEqual(nap()[0], 0)
+        self.write("b", "x.txt", "2", ago=0)
+        self.sync("b")
+        self.until(lambda: asleep() == [False, False] and self.same("one", "two"), "a change still wakes them", 10)
+        self.req("one", "POST", "/api/v1/lock", {"device": "b", "app": "Game"})
+        code, said = nap()
+        self.assertEqual(code, 4)
+        self.assertIn("Game is running on b", said)
+        self.assertEqual(asleep(), [False, False])
+        self.req("one", "POST", "/api/v1/lock", {"device": "b", "action": "release"})
+        self.req("one", "POST", "/api/v1/devices/heartbeat", {"device": "b", "version": "1", "status": "waiting on some files"})
+        self.assertEqual(nap()[0], 4)
+
     def test_sleeps_until_something_changes(self):
         exe = os.environ.get("RELAYGRID_TEST_AGENT")
         self.start("one", first="one", RELAYGRID_SLEEP_AFTER="3", RELAYGRID_GREET_EVERY="1", RELAYGRID_MAIN="1", RELAYGRID_RETURN_AFTER="1")

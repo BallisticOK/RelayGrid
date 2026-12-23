@@ -43,6 +43,7 @@ Only the server in charge answers these; a copy says `421`. See [the protocol](p
 | `POST /spaces/SPACE/commit` | Makes uploaded content the current version |
 | `POST /spaces/SPACE/restore` | `{path, sha}`: makes an old version current again |
 | `GET /wait?since=REV&timeout=25` | Answers as soon as there is something newer than `REV`, or after `timeout` seconds (at most 55) |
+| `POST /sleep` | `{device}`. The whole grid [sleeps](servers.md#sleep) at once. 409 with `error` when it can't now. |
 | `POST /devices/heartbeat` | `{device, version, status}`, about once a minute. The answer lists all server addresses. A copy answers 421, but counts it as a [witness](servers.md#when-the-server-in-charge-goes-away). |
 | `POST /lock` | `{device, app, action: "acquire" or "release", force}`. Repeat `acquire` before `ttl` seconds are over. |
 

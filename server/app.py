@@ -38,7 +38,7 @@ import zlib
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.5.1"
+VERSION = "3.6.0"
 
 
 def env(name, default=""):
@@ -807,6 +807,30 @@ class Mirror:
                 return  # that one is about to take its place back
         if self.role == "primary" and self.lie_down(active):
             event("sleep", NAME, "everything is in sync and nothing changes")
+
+    def sleep_now(self, who):
+        """Somebody asks for it. Returns why not, or nothing: a server that is away is no reason, unsynced files are."""
+        active = self.active
+        if self.asleep:
+            return ""
+        lock = lock_info()
+        if lock["held"]:
+            return f"{lock['app'] or 'A program'} is running on {lock['device']}"
+        if moving:
+            return "Files are being moved right now"
+        now = time.time()
+        for name, status, seen in q("SELECT name, status, seen FROM devices"):
+            if now - seen < 120 and not (status or "").startswith(("in sync", "synced")):
+                return f"{name} is not in sync yet"
+        for p in servers_report():
+            if p["online"] and (p["state"] != "in sync" or p["behind"]):
+                return f"{p['name']} is still copying files"
+            if p["online"] and p.get("main") and not (self.took_over or {}).get("chosen"):
+                return f"{p['name']} is about to take charge again"
+        if not self.lie_down(active):
+            return "Something changed just now"
+        event("sleep", NAME, f"{who} asked for it")
+        return ""
 
     def request(self, method, path, body=None, timeout=40, base=None, size=None):
         u = urllib.parse.urlsplit(base or self.base or "")
@@ -1999,6 +2023,9 @@ class Handler(BaseHTTPRequestHandler):
             emit("lock", held=res[1]["held"], device=res[1]["device"], app=res[1]["app"])
             return self.send(*res)
 
+        if path == "/api/v1/sleep":  # "Sleep now" in an app
+            why = mirror.sleep_now(str(body.get("device") or "Somebody")[:64])
+            return self.send(409, {"error": why}) if why else self.send(200, {"ok": True})
         if path == "/api/v1/devices/heartbeat":
             name = str(body.get("device", "?"))[:64]
             q("INSERT OR REPLACE INTO devices VALUES(?,?,?,?,?)",

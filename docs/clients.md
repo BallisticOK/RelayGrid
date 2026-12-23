@@ -4,7 +4,7 @@ Both clients follow the same rules and share one settings format. Use either on 
 
 | | Windows app | Python client |
 |---|---|---|
-| Runs on | Windows 10 and 11 | Linux, macOS, Windows; Python 3.11+ |
+| Runs on | Windows 10 and 11 | Linux, Windows, macOS (not tested); Python 3.11+ |
 | Looks like | an icon next to the clock | a command |
 | Notices local changes | at once | within about 3 seconds |
 | Notices changes elsewhere | at once | at once |
@@ -13,7 +13,7 @@ Both clients follow the same rules and share one settings format. Use either on 
 
 Open `RelayGrid.exe` once for the setup window. It copies itself to `%LOCALAPPDATA%\RelayGrid\bin` and starts at logon.
 
-Right-click the icon for **Sync now**, **Open dashboard**, **Edit settings**, **Open log** and **Open conflicts folder**.
+Right-click the icon for **Sync now**, **Sleep now** (all machines and servers go [quiet](servers.md#sleep) until something changes), **Open dashboard**, **Edit settings**, **Open log** and **Open conflicts folder**.
 
 ### Commands
 
@@ -23,6 +23,7 @@ RelayGrid.exe --install --profile my-game.json     add a profile to the existing
 RelayGrid.exe --once                               one full sync
 RelayGrid.exe --lock acquire --app "My Game"       mark the grid as in use here
 RelayGrid.exe --lock release
+RelayGrid.exe --sleep                              let the whole grid sleep; 4 when it can't now
 RelayGrid.exe --uninstall                          stop, and don't start with Windows; files stay
 ```
 

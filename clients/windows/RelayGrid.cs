@@ -28,11 +28,11 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("RelayGrid")]
-[assembly: AssemblyVersion("3.5.1.0")]
-[assembly: AssemblyFileVersion("3.5.1.0")]
+[assembly: AssemblyVersion("3.6.0.0")]
+[assembly: AssemblyFileVersion("3.6.0.0")]
 
 class Program {
-    public const string Version = "3.5.1";
+    public const string Version = "3.6.0";
     public static string Home = Environment.GetEnvironmentVariable("RELAYGRID_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RelayGrid");
 
     // Two set-ups with different homes can run side by side.
@@ -47,6 +47,7 @@ class Program {
             ServicePointManager.DefaultConnectionLimit = 16;
             string mode = args.Length > 0 ? args[0] : "--agent";
             if (mode == "--install") return Installer.Install(args);
+            if (mode == "--sleep") { string said; int r = new SyncEngine(Config.Load()).SleepNow(out said); Console.Out.Write(said); return r; }
             if (mode == "--check") return Config.Load() != null ? 0 : 1;  // can this version run here?
             if (mode == "--guard") return Updater.Guard(int.Parse(args[1]));
             if (mode == "--uninstall") return Installer.Uninstall();
@@ -742,6 +743,16 @@ class SyncEngine {
         catch (Exception e) { Log.Write("sync once failed: " + e); return 1; }
     }
 
+    // Asks for the whole grid to sleep at once. 0: it does, 4: not now, `said` tells why, 2: no server.
+    public int SleepNow(out string said) {
+        try {
+            var b = new Dictionary<string, object>(); b["device"] = Cfg.device;
+            int st; var d = Api.Json("POST", "/api/v1/sleep", b, 15000, out st);
+            object v; said = st == 200 ? "Everything is asleep until something changes" : st == 404 ? "The server in charge is too old for this" : d.TryGetValue("error", out v) ? v as string : "It didn't work";
+            return st == 200 ? 0 : 4;
+        } catch (ServerDown) { said = "No server can be reached"; return 2; }
+    }
+
     public bool Heartbeat(string status) {
         try {
             var b = new Dictionary<string, object>(); b["device"] = Cfg.device; b["version"] = Program.Version; b["status"] = status;
@@ -776,6 +787,7 @@ class SyncEngine {
 static class Agent {
     static SyncEngine eng;
     static volatile bool dirty = true, asked = false;  // asked: "Sync now" also syncs what is paused
+    static volatile bool sleepy;  // "Sleep now" was clicked
     static volatile HashSet<string> paused = new HashSet<string>();
     static DateTime lastEvent = DateTime.MinValue;
     static NotifyIcon tray;
@@ -813,6 +825,8 @@ static class Agent {
         tray = new NotifyIcon { Icon = MakeIcon(), Text = "RelayGrid", Visible = true };
         var menu = new ContextMenuStrip();
         menu.Items.Add("Sync now", null, (s, a) => { asked = true; dirty = true; lastEvent = DateTime.MinValue; });
+        var nap = menu.Items.Add("Sleep now (all PCs and servers)", null, (s, a) => { sleepy = true; });
+        menu.Opening += (s, a) => { nap.Enabled = !eng.Asleep; nap.Text = eng.Asleep ? "Asleep until something changes" : "Sleep now (all PCs and servers)"; };
         menu.Items.Add("Open dashboard", null, (s, a) => {
             if (dash != null) { Process.Start(dash.Url); return; }
             string b = eng.Api.BaseUrl ?? eng.Cfg.servers[0];
@@ -898,7 +912,8 @@ static class Agent {
                     Log.Write(was + " closed here; syncing");
                     dirty = true; lastEvent = DateTime.MinValue;
                 }
-                bool due = dirty && (DateTime.UtcNow - lastEvent).TotalSeconds >= 2;
+                if (sleepy && app == null) dirty = true;  // first send what is new here
+                bool due = dirty && (sleepy || (DateTime.UtcNow - lastEvent).TotalSeconds >= 2);
                 bool now = asked;
                 if (now || (!allPaused && (due || (DateTime.UtcNow - lastFull).TotalMinutes >= (sleeps ? 60 : 5) || (was != null && app == null)))) {
                     dirty = asked = false;
@@ -917,10 +932,19 @@ static class Agent {
                     lastBeat = eng.Offline ? DateTime.UtcNow.AddSeconds(-50) : DateTime.UtcNow;
                 }
                 was = app;
+                if (sleepy) {
+                    sleepy = false;
+                    string said = "Some files here are still being written";
+                    if (app != null) said = app + " is running here";
+                    else if (!dirty) { eng.Heartbeat(eng.Status); eng.SleepNow(out said); }
+                    Log.Write("sleep now: " + said);
+                    tray.ShowBalloonTip(5000, "RelayGrid", said, ToolTipIcon.None);
+                }
                 if (app == null && !dirty && Updater.Ready(eng.Cfg)) { tray.Visible = false; Environment.Exit(0); }
             } catch (ServerDown e) {
                 if (!down || e.Message != lastWhy) Log.Write("offline: " + e.Message + " (will keep trying)");
                 lastWhy = e.Message; down = true; dirty = true; lastEvent = DateTime.UtcNow;
+                if (sleepy) { sleepy = false; tray.ShowBalloonTip(5000, "RelayGrid", "No server can be reached", ToolTipIcon.None); }
                 SetTip(e is ServerBehind ? "paused, see the log" : "no server, retrying");
                 eng.Offline = true;
                 if (eng.Asleep) { eng.Asleep = false; eng.Api.EndWait(); }  // that one waits for a server that is gone

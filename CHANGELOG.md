@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 3.6.0 (2026-12-23)
+
+- **Sleep now:** in the tray menu of any PC, or `relaygrid.py sleep`: servers and apps go to sleep at once, unless a watched program runs or files are still on their way.
+
 ## 3.5.1 (2026-12-23)
 
 - **Dashboard:** a page in the background asks the servers nothing, and an open one asks less while they sleep.

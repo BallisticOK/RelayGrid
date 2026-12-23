@@ -116,6 +116,9 @@ Asleep, nothing runs on a timer: no news between servers, no health checks by th
 holds one silent connection to the server in charge. The system sends an empty packet over it every 10 minutes, to notice when the
 other end is gone. Once an hour each app compares its folders, in case Windows missed a change.
 
+**Sleep now** in an app does the same at once, also while a server is offline. It is refused while a watched program runs, files are being
+moved, or a machine or copy is not in sync.
+
 A changed file, a watched program that starts, a lost connection or a switch of servers wakes everyone at once. Opening a dashboard
 asks the servers how they are without waking them. A server that goes away is noticed by its broken connection; one that loses
 power can take about 12 minutes, or until the next change. While a server is offline or a copy is behind, the grid stays awake.

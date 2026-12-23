@@ -14,7 +14,7 @@ It follows the same rules as clients/windows/RelayGrid.cs; docs/protocol.md expl
 import argparse, hashlib, http.client, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 
-VERSION = "3.5.1"
+VERSION = "3.6.0"
 HOME = os.environ.get("RELAYGRID_HOME") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "relaygrid")
 CONFIG = os.path.join(HOME, "config.json")
 COMMON = ["*.lock", "*.tmp", "~relaygrid-*", "~gta6sync-*", "desktop.ini", "Thumbs.db", ".DS_Store"]
@@ -593,6 +593,7 @@ def main():
     s.add_argument("--servers"); s.add_argument("--token"); s.add_argument("--device")
     s.add_argument("--space", action="append", default=[], metavar="ID=PATH")
     sub.add_parser("run", help="keep syncing"); sub.add_parser("sync", help="sync once"); sub.add_parser("status", help="show the server's view")
+    sub.add_parser("sleep", help="let all servers and machines sleep until something changes")
     sub.add_parser("check", help="whether this version can run here")
     sub.add_parser("dashboard", help="print the link to this machine's own dashboard")
     k = sub.add_parser("lock", help="tell the other machines that a program is in use here")
@@ -618,6 +619,11 @@ def main():
         import dashboard  # noqa: F401
         load_config()
         return 0
+    if a.cmd == "sleep":
+        cfg = load_config()
+        st, d = Api(cfg).json("POST", "/api/v1/sleep", {"device": cfg["device"]}, 15)
+        print("everything is asleep until something changes" if st == 200 else "the server in charge is too old for this" if st == 404 else d.get("error", "it didn't work"))
+        return 0 if st == 200 else 4
     if a.cmd == "dashboard":
         import dashboard
         try:
