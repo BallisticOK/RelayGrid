@@ -196,8 +196,9 @@ class Grid(unittest.TestCase):
         self.until(lambda: self.holds("two", "other text") and whole("two") and len(prints()) == 1, "a copy repairs its files and its manifest")
 
         # no server has it any more: a PC with that version sends it, one with another version does not
-        for n in ("one", "two", "three"):
+        for n in ("one", "two", "three"):  # all of them before anyone notices, or a server gets it back from the next one
             self.spoil(n, "good text")
+        for n in ("one", "two", "three"):
             self.req(n, "GET", "/api/v1/blobs/" + sha)
         self.until(lambda: self.get("one", "/api/v1/spaces/files/manifest")["need"] == [sha], "the server says what it needs")
         self.write("b", "x.txt", "different", 60 * 60)
