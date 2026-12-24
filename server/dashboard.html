@@ -117,8 +117,8 @@ kbd{border:1px solid var(--line-2);border-radius:4px;padding:1px .35rem;font-siz
 .transfer{display:flex;flex-wrap:wrap;align-items:center;gap:.32rem 1rem;background:#0b1725f5;padding:.66rem 1rem;border:1px solid var(--direction);border-radius:8px;box-shadow:0 0 28px #000a}
 .transfer b{flex:1}.transfer span{font:.94rem var(--mono)}
 progress{accent-color:var(--direction);width:100%;height:.42rem;display:block}
-.short .volume,.stack .volume,.dense .client .model,.compact .volume,.micro .bin .num{display:none}
-.dense .client .caption{bottom:auto;top:0;transform:translate(-50%,-50%)}
+.short .volume,.stack .volume,.bare .model,.compact .volume,.micro .bin .num{display:none}
+#stage#stage .bare:not(.fused) .caption,#map .bare .caption{bottom:auto;top:0;transform:translate(-50%,-50%)}
 .compact .caption,.stack .client .caption{flex-direction:column;gap:0}
 .compact .caption strong,.stack .caption strong{font-size:1rem}
 .compact .caption{bottom:96%}
@@ -936,6 +936,22 @@ h2,.eyebrow,.maphead h2{letter-spacing:.045em;text-transform:uppercase;font-weig
 .specs .warm u{background:var(--warn)}.specs .hot u{background:var(--bad)}
 .host .specs{border-color:#8a5a2c}.peer .specs{border-color:#6d5291}
 .peer .volume{display:none!important}
+/* Servers that stand close together: name, state and meters become one card, beside the server or, without room for that, in its place. */
+#stage#stage .fused .caption{left:var(--cardx);right:auto;bottom:50%;top:auto;transform:none;box-sizing:border-box;width:var(--card);max-width:none;flex-direction:column;align-items:flex-start;gap:0;padding:.26rem .6rem .1rem;border-bottom:0;border-radius:3px 3px 0 0;background:#101316}
+#stage#stage .fused .caption strong{max-width:100%;line-height:1.25}
+#stage#stage .fused .specs{left:var(--cardx);top:50%;transform:none;box-sizing:border-box;width:var(--card);gap:.6rem;padding:.2rem .6rem .42rem;border-top:0;border-left:3px solid var(--peer);border-radius:0 0 3px 3px;background:#101316}
+#stage#stage .fused .caption{border-color:#6d5291;border-left:3px solid var(--peer)}
+#stage#stage .fused .specs span{display:grid;flex:1 1 0;min-width:0;column-gap:.2rem;text-align:left}
+#stage#stage .fused .specs em{font-size:.76rem}#stage#stage .fused .specs b{font-size:.84rem;text-align:right}
+#stage#stage .fused.flat .caption{flex-direction:row;align-items:center;justify-content:space-between;gap:.5rem}
+#stage#stage .fused.flat .status{flex:none;font-size:.78rem}
+#stage#stage .fused.beside .model{display:block}#stage#stage .fused.alone .model{display:none}
+#stage#stage.compact .fused .caption,#stage#stage.compact .fused .specs{padding-left:6px;padding-right:6px}
+#stage#stage.compact .fused .specs{gap:6px}
+#stage#stage.compact .fused.flat .status{font-size:0;gap:0}
+#stage#stage.compact .fused.flat .caption{padding-top:1px}
+#stage#stage.compact .fused .specs span{display:block;text-align:center}
+#stage#stage.compact .fused .specs em,#stage#stage.compact .fused .specs b{display:block;font-size:9.5px;line-height:1.2;text-align:center}
 .compact .specs{gap:.42rem;padding:.12rem .34rem .2rem;top:95%}.compact .specs span{display:block;min-width:0;text-align:center}
 .compact .specs em,.compact .specs b{display:block;font-size:9.5px;line-height:1.2}.compact .specs i{display:block;height:3px}.compact .specs{background:#101316}
 #map .specs,.slim .specs{display:none}
@@ -2099,6 +2115,7 @@ const Live = (() => {
     root.classList.toggle("micro",bh<38);
     const place=(i,x,y,w)=>{
       let obj=$id("unit"+i);
+      obj.classList.remove("fused","beside","alone","flat","bare");
       obj.style.cssText=`left:${x}px;top:${y}px;width:${w}px;--label:${Math.min(phone?W*.286:W*.26,Math.max(w,phone?103:170))}px`;
     };
     place(0,centerX,centerY,hostW);
@@ -2121,10 +2138,24 @@ const Live = (() => {
       }
     }
     stations.forEach((d,i)=>{
-      const right=i>=side,j=right?i-side:i,dir=right?-1:1,n=right?stations.length-side:side,machineW=sized(n),unitH=field/n;
-      const x=right?W-offset:offset,y=centerY+field*((j+.5)/n-.5);
-      place(i+1,x,y,machineW);
-      const a=x+dir*(hide?Math.min(W*.13,85):machineW*.37),b=centerX-dir*hostW*.31,m=(a+b)/2;
+      const right=i>=side,j=right?i-side:i,dir=right?-1:1,n=right?stations.length-side:side,machineW=sized(n),unitH=field/n,hide=n>1&&unitH<112;
+      let x=right?W-offset:offset,start=hide?Math.min(W*.13,85):machineW*.37;const y=centerY+field*((j+.5)/n-.5);
+      place(i+1,x,y,machineW);$id("unit"+(i+1)).classList.toggle("bare",hide);
+      if(d.peer&&!mini&&field>=118){
+        const obj=$id("unit"+(i+1)),rem=parseFloat(getComputedStyle(document.documentElement).fontSize),edge=phone?4:margin,gap=.5*rem;
+        // Its own height counts even while the dense layout hides the picture.
+        if(unitH<machineW*.72+(phone?72:6.4*rem)){
+          const card=phone?Math.min(W*.3,132):14*rem,out=edge+card+gap+machineW/2;
+          const beside=board&&W/2-hostW/2-out-machineW/2>W*.06;
+          x=beside?(right?W-out:out):(right?W-edge-card/2:edge+card/2);
+          place(i+1,x,y,machineW);
+          obj.classList.toggle("bare",hide);obj.classList.add("fused",beside?"beside":"alone");obj.classList.toggle("flat",unitH<(phone?72:5.9*rem));
+          obj.style.setProperty("--card",card+"px");
+          obj.style.setProperty("--cardx",(beside?right?machineW+gap:-gap-card:(machineW-card)/2)+"px");
+          start=beside?machineW*.45:card/2+4;
+        }
+      }
+      const a=x+dir*start,b=centerX-dir*hostW*.31,m=(a+b)/2;
       ["up","down"].forEach((w,ix)=>{
         const dy=(ix?1:-1)*Math.min(24*S,unitH*.092),y1=y+dy,y2=centerY+dy+(y-centerY)*.23;
         const points=w==="up"?[a,y1,b,y2]:[b,y2,a,y1];

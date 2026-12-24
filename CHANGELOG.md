@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 3.8.1 (2026-12-24)
+
+- **Live map with three or more servers:** name, state, load, memory and disk of each server are one card beside it, and no longer cover each other. In narrow windows and on phones the card takes the place of the picture.
+- In small windows, many servers no longer hide the names and pictures of the PCs.
+- `tools/demo.py --servers N` runs the practice grid with up to five servers.
+
 ## 3.8.0 (2026-12-23)
 
 - **Every server checks its own files against its manifest,** also the one in charge: a quick look every hour and after taking charge, every byte once a day. A missing or damaged file comes back from whichever server has it, and otherwise from a PC that has exactly that version.

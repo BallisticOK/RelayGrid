@@ -7,7 +7,8 @@ Nothing real is touched; everything is in a temporary folder that is removed at 
 read from server/dashboard.html at every refresh, so this is also the way to work on it.
 
     --quiet   no traffic          --no-layout   how it looks without a layout.json
-    --empty   no files at all     --port N      the servers use N and N+1
+    --empty   no files at all     --port N      the servers use N, N+1 and so on
+    --servers N   2 to 5 servers instead of two
 """
 import argparse, hashlib, http.client, json, os, random, shutil, subprocess, sys, tempfile, threading, time
 
@@ -15,18 +16,20 @@ p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDes
 for f in ("quiet", "empty", "no-layout"):
     p.add_argument("--" + f, action="store_true")
 p.add_argument("--port", type=int, default=8795)
-p.add_argument("--second", help=argparse.SUPPRESS)  # used by this script itself: the second server's folder
+p.add_argument("--servers", type=int, default=2, choices=range(2, 6))
+p.add_argument("--second", help=argparse.SUPPRESS)  # used by this script itself: the folder of a further server
+p.add_argument("--number", type=int, default=1, help=argparse.SUPPRESS)  # and which one it is
 a = p.parse_args()
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TOKEN, NAMES = "demo", ("Atlas", "Nova")
-me = 1 if a.second else 0
+TOKEN, NAMES = "demo", ("Atlas", "Nova", "Luna", "Vega", "Orion")[:a.servers]
+me = a.number if a.second else 0
 tmp = tempfile.TemporaryDirectory(prefix="relaygrid-demo-", ignore_cleanup_errors=True)
 data = a.second or tmp.name
 if not a.no_layout:
     shutil.copy(os.path.join(ROOT, "examples", "layouts", "home.json"), os.path.join(data, "layout.json"))
 os.environ.update(RELAYGRID_DATA=data, RELAYGRID_TOKEN=TOKEN, RELAYGRID_PORT=str(a.port + me), RELAYGRID_NAME=NAMES[me],
-                  RELAYGRID_URLS=f"http://127.0.0.1:{a.port + me}", RELAYGRID_PEERS=f"{NAMES[1 - me]}=http://127.0.0.1:{a.port + 1 - me}",
-                  RELAYGRID_PRIMARY="1" if me else "")
+                  RELAYGRID_URLS=f"http://127.0.0.1:{a.port + me}", RELAYGRID_PEERS=",".join(f"{n}=http://127.0.0.1:{a.port + i}" for i, n in enumerate(NAMES) if i != me),
+                  RELAYGRID_PRIMARY=f"http://127.0.0.1:{a.port}" if me else "")
 sys.path.insert(0, os.path.join(ROOT, "server"))
 sys.dont_write_bytecode = True
 import app  # noqa: E402
@@ -43,7 +46,12 @@ if me:
     srv.serve_forever()
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 with tempfile.TemporaryDirectory(prefix="relaygrid-demo-", ignore_cleanup_errors=True) as other:
-    second = subprocess.Popen([sys.executable, __file__, "--second", other, "--port", str(a.port)] + ["--no-layout"] * a.no_layout, stdin=subprocess.PIPE)
+    others = []
+    for i in range(1, a.servers):
+        folder = os.path.join(other, str(i))
+        os.mkdir(folder)
+        others.append(subprocess.Popen([sys.executable, __file__, "--second", folder, "--number", str(i), "--servers", str(a.servers), "--port", str(a.port)]
+                                       + ["--no-layout"] * a.no_layout, stdin=subprocess.PIPE))
     # Each machine has its own loopback address, because the server tells machines apart by address.
     IP = {"Desktop": "127.0.0.1" if sys.platform == "darwin" else "127.0.0.2", "Laptop": "127.0.0.1" if sys.platform == "darwin" else "127.0.0.3"}
     current, blob = {}, {}
@@ -140,4 +148,4 @@ with tempfile.TemporaryDirectory(prefix="relaygrid-demo-", ignore_cleanup_errors
     except KeyboardInterrupt:
         pass
     finally:
-        second.terminate()
+        [x.terminate() for x in others]
