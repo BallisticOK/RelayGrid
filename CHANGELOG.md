@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 3.8.2 (2026-12-25)
+
+- **Live map with several groups:** each group has its own row of boxes with its name on it, where the window is wide enough. On phones each group is a block of its own.
+
 ## 3.8.1 (2026-12-24)
 
 - **Live map with three or more servers:** name, state, load, memory and disk of each server are one card beside it, and no longer cover each other. In narrow windows and on phones the card takes the place of the picture.

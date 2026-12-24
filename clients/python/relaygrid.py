@@ -14,7 +14,7 @@ It follows the same rules as clients/windows/RelayGrid.cs; docs/protocol.md expl
 import argparse, hashlib, http.client, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 
-VERSION = "3.8.1"
+VERSION = "3.8.2"
 HOME = os.environ.get("RELAYGRID_HOME") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "relaygrid")
 CONFIG = os.path.join(HOME, "config.json")
 COMMON = ["*.lock", "*.tmp", "~relaygrid-*", "~gta6sync-*", "desktop.ini", "Thumbs.db", ".DS_Store"]

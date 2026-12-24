@@ -963,6 +963,11 @@ h2,.eyebrow,.maphead h2{letter-spacing:.045em;text-transform:uppercase;font-weig
 .lead{max-width:30rem;padding:1.4rem;color:var(--text)}.lead::backdrop{background:#000a}.lead .row{margin-top:1rem;justify-content:flex-end}
 #serverRows .mach+.mach{border-top:1px solid var(--line)}
 #bins .bin:hover{transform:translateY(-2px)}
+/* With several groups on the map, the name of each stands over its boxes, on a line as wide as they are. */
+#bins .crew{position:absolute;display:flex;align-items:center;gap:.7rem;color:var(--accent);font:600 .95rem var(--mono);letter-spacing:.14em;text-transform:uppercase;white-space:nowrap;pointer-events:none}
+#bins .crew:before,#bins .crew:after{content:"";flex:1 1 0;min-width:.4rem;height:1px;background:#5c6064}
+.compact #bins .crew{font-size:10px;gap:0}.compact #bins .crew span{background:#0d0f12;padding:0 6px}
+#stage#stage .snug .num{font-size:.78rem}#stage#stage .tight .byteCount{display:none}#stage#stage .tight b{font-size:.84rem}
 #bins .bin.north:hover{transform:translateY(2px)}
 #stage.micro #bins .bin.lit{transform:none}
 #stage.micro #bins .bin.lit:after{display:none}
@@ -2095,13 +2100,24 @@ const Live = (() => {
     cv.width=W*ratio;cv.height=H*ratio;ctx.setTransform(ratio,0,0,ratio,0,0);
     const phone=W<650,compact=mini||phone,small=H<340;
     S=Math.min(2,Math.max(.75,Math.min(W/1450,H/460)));
-    const board=!mini&&W>=640&&H>=265&&fs.length<=Math.floor(W/101)*2;
+    const rem=parseFloat(getComputedStyle(document.documentElement).fontSize),fit=Math.floor(W/101);
+    const board=!mini&&W>=640&&H>=265&&fs.length<=fit*2;
+    const crews=[];fs.forEach((f,i)=>{const g=crews[crews.length-1];if(g&&g.l===f.l)g.n++;else crews.push({l:f.l,name:f.lname,at:i,n:1})});
+    const named=!mini&&crews.length>1,lh=named?phone?14:1.4*rem:0;
+    // On the board a group stays in one row when it fits there: the first ones on top, the others below.
+    const split=named?crews.slice(1).map(g=>g.at).filter(k=>k<=fit&&fs.length-k<=fit).sort((a,b)=>Math.abs(a-fs.length/2)-Math.abs(b-fs.length/2))[0]:0;
     root.classList.toggle("board",board);
-    const cols=board?Math.max(1,Math.ceil(fs.length/2)):Math.min(fs.length||1,W<335?3:phone?4:W<1140?6:Math.max(11,Math.floor(W/115)));
-    const rows=Math.ceil(fs.length/cols), gap=phone?4:Math.max(7,10*S),margin=mini?0:phone?7:18*S;
-    const bh=phone?Math.max(23,Math.min(35,H*.083)):Math.min(76,Math.max(42,H*.091));
-    const base=H-margin-rows*(bh+gap)+gap, bw=(W-margin*2+gap)/cols-gap;
-    const field=mini||!fs.length?H:board?(H-2*(margin+bh))*.82:base-Math.max(phone?22:31,base*(phone?.14:.22));
+    const cols=board?split||Math.max(1,Math.ceil(fs.length/2)):Math.min(fs.length||1,W<335?3:phone?4:W<1140?6:Math.max(11,Math.floor(W/115)));
+    const lines=[];  // below the map: [first box, how many, group], and every group starts a new line
+    if(!board)for(const g of named?crews:[{at:0,n:fs.length}]){
+      const k=Math.ceil(g.n/cols);
+      for(let j=0,at=g.at;j<k;j++){const n=named?Math.ceil((g.at+g.n-at)/(k-j)):Math.min(cols,g.at+g.n-at);lines.push([at,n,j?null:g]);at+=n}
+    }
+    const rows=board?2:lines.length, gap=phone?4:Math.max(7,10*S),margin=mini?0:phone?7:18*S;
+    const bh=phone?Math.max(23,Math.min(35,H*(rows>4?.062:.083))):Math.min(76,Math.max(42,H*.091));
+    const edgeY=board&&named?Math.max(margin,lh+5*S):margin;
+    const base=H-margin-rows*(bh+gap)+gap-lh*(named?crews.length-1:0), wide=(W-margin*2+gap)/cols-gap;
+    const field=mini||!fs.length?H:board?(H-2*(edgeY+bh))*.82:base-lh-Math.max(phone?22:31,base*(phone?.14:.22));
     const pcs=stations.filter(d=>!d.peer).length,side=pcs&&pcs<stations.length?pcs:Math.ceil(stations.length/2),unitH=field/Math.max(side,stations.length-side,1);
     const centerX=W/2,centerY=board?H*.5:Math.max(field*.55,Math.min(field*.79,54)), hostW=Math.min(W*(mini?.36:phone?.38:.325),field*(mini||phone?1:1.07),720);
     const stack=side>1,hide=stack&&unitH<112;
@@ -2142,7 +2158,7 @@ const Live = (() => {
       let x=right?W-offset:offset,start=hide?Math.min(W*.13,85):machineW*.37;const y=centerY+field*((j+.5)/n-.5);
       place(i+1,x,y,machineW);$id("unit"+(i+1)).classList.toggle("bare",hide);
       if(d.peer&&!mini&&field>=118){
-        const obj=$id("unit"+(i+1)),rem=parseFloat(getComputedStyle(document.documentElement).fontSize),edge=phone?4:margin,gap=.5*rem;
+        const obj=$id("unit"+(i+1)),edge=phone?4:margin,gap=.5*rem;
         // Its own height counts even while the dense layout hides the picture.
         if(unitH<machineW*.72+(phone?72:6.4*rem)){
           const card=phone?Math.min(W*.3,132):14*rem,out=edge+card+gap+machineW/2;
@@ -2170,13 +2186,26 @@ const Live = (() => {
         wire(w+d.name,`M${points[0]} ${points[1]}C${m} ${points[1]} ${m} ${points[3]} ${points[2]} ${points[3]}`,d.online&&!noServer()?w:"disconnected",true,i+1);
       });
     });
+    $id("bins").querySelectorAll(".crew").forEach(x=>x.remove());
+    const sign=(g,left,top,width)=>{
+      const el=document.createElement("div");el.className="crew";el.innerHTML="<span>"+esc(g.name)+"</span>";
+      el.style.cssText=`left:${left}px;top:${top}px;width:${width}px;height:${lh}px`;$id("bins").append(el);
+    };
+    if(board&&named)for(const row of [0,1]){
+      const from=row?cols:0,n=row?fs.length-cols:cols,w=(W-margin*2+gap)/n;
+      for(const g of crews){
+        const a=Math.max(g.at,from),b=Math.min(g.at+g.n,from+n);
+        if(a<b)sign(g,margin+(a-from)*w,row?H-edgeY+2*S:edgeY-lh-2*S,(b-a)*w-gap);
+      }
+    }
     fs.forEach((f,i)=>{
-      const col=i%cols,row=Math.floor(i/cols);
+      const col=board&&i>=cols?i-cols:i%cols,row=board?+(i>=cols):lines.findIndex(l=>i>=l[0]&&i<l[0]+l[1]);
       const bin=$id("bin"+i);
       bin.classList.toggle("north",board&&row===0);
       if(board){
         const n=row?fs.length-cols:cols,w=(W-margin*2+gap)/n-gap;
-        const x=margin+col*(w+gap)+w/2,y=row?H-margin-bh:margin,dir=row?1:-1;
+        const x=margin+col*(w+gap)+w/2,y=row?H-edgeY-bh:edgeY,dir=row?1:-1;
+        bin.classList.toggle("snug",w<11*rem);bin.classList.toggle("tight",w<9*rem);
         bin.style.cssText=`left:${x-w/2}px;top:${y}px;width:${w}px;height:${bh}px`;
         const edge=row?y:y+bh,frac=(x-centerX)/centerX;
         const from=centerY+dir*hostW*.225,a=centerX+frac*hostW*.33;
@@ -2188,7 +2217,10 @@ const Live = (() => {
         defs.push(`<path d="${route}" class="twin" transform="translate(${side*5*S} ${-dir*5*S})"/><circle cx="${a}" cy="${from}" r="${2.7*S}" class="via"/><circle cx="${x-side*r}" cy="${mid}" r="${2.4*S}" class="via"/>`);
         return;
       }
-      const x=margin+col*(bw+gap)+bw/2,y=base+row*(bh+gap);
+      bin.classList.remove("snug","tight");
+      const [at,n]=lines[row],bw=named?(W-margin*2+gap)/n-gap:wide,above=lines.slice(1,row+1).filter(l=>l[2]).length;
+      const x=margin+(i-at)*(bw+gap)+bw/2,y=base+row*(bh+gap)+above*lh;
+      if(named&&lines[row][2]&&i===at)sign(lines[row][2],margin,y-lh-1,W-margin*2);
       $id("bin"+i).style.cssText=`left:${x-bw/2}px;top:${y}px;width:${bw}px;height:${bh}px`;
       const a=centerX+(x-centerX)*.1,b=centerY+hostW*.19;
       const xx=row?x+(x>centerX?-1:1)*(bw+gap)/2:x;
