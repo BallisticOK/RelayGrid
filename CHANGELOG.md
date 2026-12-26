@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **GTA VI pause menu:** the RelayGrid button stays in the main pause list with VISE 0.9.8 and newer, which otherwise move it into their own page.
+
 ## 3.8.2 (2026-12-25)
 
 - **Live map with several groups:** each group has its own row of boxes with its name on it, where the window is wide enough. On phones each group is a block of its own.

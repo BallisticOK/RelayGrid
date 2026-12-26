@@ -1545,7 +1545,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     try {
         const vise::Host api(host);
         if (const auto st = api.check(); st != VISE_OK) return st;
-        if (const auto st = vise::fill_info(info, "relaygrid-pause", "3.2.0", "RelayGrid"); st != VISE_OK) return st;
+        if (const auto st = vise::fill_info(info, "relaygrid-pause", "3.2.1", "RelayGrid"); st != VISE_OK) return st;
         if (!api.has_capability("hooks") || !api.has_capability("pause_menu") || !api.has_capability("overlay_draw")) return VISE_ERR_NOT_SUPPORTED;
         g.host = api;
         g.stop = false;
@@ -1566,7 +1566,14 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             e.label = vise::view(std::string_view(ROW_LABEL));
             e.on_select = &on_select;
             e.icon_kind = VISE_PAUSE_ICON_DEFAULT;
+            // Since 0.9.8 VISE puts entries inside its own "VISE Plugins" page unless they ask for the main list, where our
+            // press handling looks for the row. Older ones refuse any flag, and have only the main list.
+            e.flags = 1u; // VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL, not in the 0.9.5 headers
             st = host->register_pause_entry(host->ctx, &e, &g.row);
+            if (st == VISE_ERR_INVALID_ARG) {
+                e.flags = 0;
+                st = host->register_pause_entry(host->ctx, &e, &g.row);
+            }
         }
         if (st != VISE_OK) {
             for (auto& h : g.hooks) if (vise_handle_valid(h)) (void)api.unregister_hook(h);
