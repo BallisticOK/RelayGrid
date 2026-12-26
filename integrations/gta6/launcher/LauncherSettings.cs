@@ -10,7 +10,7 @@ using System.Web.Script.Serialization;
 // engine: LARP_* variables and arguments. It is read at every start, so a change made there is used at the next one.
 // The graphics options in settings.ini need nothing here: the engine reads that file itself.
 // The names and values were recorded from launcher 0.5.2, by pressing Play with a stand-in for the engine.
-static class LauncherSettings {
+static partial class LauncherSettings {
     const string Sunset = "bg=#07142b;bg-elevated=#0b1d3d;surface=#112954;surface-hover=#17376e;border=#1e3e78;border-strong=#3968b8;" +
         "fg=#f3f7ff;fg-muted=#a9c2e8;fg-subtle=#6d8cc0;accent=#ff74be;accent-fg=#07142b;ok=#5eead4;warn=#fbbf24;danger=#fb7185";
 

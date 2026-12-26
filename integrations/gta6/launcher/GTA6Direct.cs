@@ -5,7 +5,7 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-// Starts Tequila's engine straight into the game with the settings the launcher uses, and keeps saves
+// Starts Tequila's engine (or Slopy's, when slopy.exe is beside this program) straight into the game with the settings the launcher uses, and keeps saves
 // in step through RelayGrid (sync before playing, play lock, sync after quitting).
 //
 // Settings: GTA6-Direct.env beside this exe (synced between machines), then what is chosen in Tequila's own
@@ -141,10 +141,11 @@ class GTA6Direct {
     static int Main(string[] cli) {
         dir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
         if (cli.Length > 0 && cli[0] == "--splash") return Splash.Run(dir, cli);
-        string engine = Path.Combine(dir, "tequila.exe");
+        bool slopy = File.Exists(Path.Combine(dir, "slopy.exe"));  // Slopy: a runner made from Tequila, with its own launcher
+        string engine = Path.Combine(dir, slopy ? "slopy.exe" : "tequila.exe");
         string args = null;
         LoadEnv(Path.Combine(dir, "GTA6-Direct.env"), ref args);
-        string source = LauncherSettings.Apply(dir, ref args);
+        string source = slopy ? LauncherSettings.ApplySlopy(dir, ref args) : LauncherSettings.Apply(dir, ref args);
         LoadEnv(Path.Combine(dir, "GTA6-Direct.local.env"), ref args);
         if (cli.Length > 1 && cli[0] == "--show-settings") {
             var all = new System.Collections.Generic.List<string>();
